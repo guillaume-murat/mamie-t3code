@@ -1,0 +1,3425 @@
+diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
+index 51e10970..0c51f8d4 100644
+--- a/apps/web/src/components/Sidebar.tsx
++++ b/apps/web/src/components/Sidebar.tsx
+@@ -273,6 +273,7 @@ import {
+   useSidebarOutlines,
+ } from "./sidebar/SidebarThreadGroup";
+ import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
++import { SidebarCoach } from "./sidebar/SidebarCoach";
+ import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
+ import { onNavigationBlocked } from "../lib/navigationBlockers";
+ import { restoreFocusOnThreadReenter } from "../lib/terminalFocus";
+@@ -3739,6 +3740,29 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+ 
+   const viewed = newThreadContext.activeThread ?? newThreadContext.activeDraftThread;
+   const hasEnvironmentFilter = excludedEnvironmentIds.size > 0;
++  let coachHasWorkingThread = false;
++  let coachHasAttentionThread = false;
++  for (const list of [pinnedThreads, workingThreads, activeThreads]) {
++    for (const thread of list) {
++      if (isThreadWorking(thread)) {
++        coachHasWorkingThread = true;
++      }
++      if (
++        thread.hasPendingApprovals ||
++        thread.hasPendingUserInput ||
++        thread.pendingSubagentRequest != null
++      ) {
++        coachHasAttentionThread = true;
++      }
++      if (coachHasWorkingThread && coachHasAttentionThread) break;
++    }
++    if (coachHasWorkingThread && coachHasAttentionThread) break;
++  }
++  const mountSidebarCoach = !boringSidebarEnabled && !isMobile;
++  const coachFloorMode: "settled" | "footer" =
++    settledCount > 0 && !settledShelfExpanded && renderedSettledThreads.length === 0
++      ? "settled"
++      : "footer";
+   const canReuseCurrentProject = shouldCreateNewThreadInCurrentProject(
+     hasEnvironmentFilter,
+     scopeGroups.length,
+@@ -4507,6 +4531,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
+           ) : null}
+         </SidebarGroup>
+       </SidebarContent>
++      {mountSidebarCoach ? (
++        <SidebarCoach
++          hasWorkingThread={coachHasWorkingThread}
++          hasAttentionThread={coachHasAttentionThread}
++          floorMode={coachFloorMode}
++          hidden={dragState !== null}
++          scrollContentRef={sidebarContentRef}
++        />
++      ) : null}
+       <SidebarChromeFooter isElectron={isElectron} />
+     </SidebarFolderDrop>
+   );
+diff --git a/apps/web/src/components/sidebar/SidebarCoach.tsx b/apps/web/src/components/sidebar/SidebarCoach.tsx
+new file mode 100644
+index 00000000..9151e397
+--- /dev/null
++++ b/apps/web/src/components/sidebar/SidebarCoach.tsx
+@@ -0,0 +1,433 @@
++import {
++  memo,
++  useEffect,
++  useId,
++  useLayoutEffect,
++  useRef,
++  useState,
++  type CSSProperties,
++  type RefObject,
++} from "react";
++
++import "./sidebarCoach.css";
++
++import {
++  COACH_STORAGE_KEY,
++  completeCoachExercise,
++  createInitialCoachState,
++  formatChronoDeSerieLine,
++  formatCompletedSetCounterLine,
++  getCoachCountdown,
++  getCompletedSetHoverLines,
++  getCompletedSetSummary,
++  getNextCoachWakeDelayMs,
++  loadCoachPersistedState,
++  nextCoachExercise,
++  pauseCoach,
++  pickLatestCompletedSetTally,
++  saveCoachPersistedState,
++  syncWorkingSignal,
++  tickCoachState,
++  wakeCoachManually,
++  type CoachState,
++} from "./sidebarCoachCore";
++import {
++  getCoachPostureForState,
++  getCoachSpriteAnimation,
++  getCoachSpriteKeyForState,
++} from "./sidebarCoachSprites";
++
++export interface SidebarCoachProps {
++  readonly hasWorkingThread: boolean;
++  readonly hasAttentionThread: boolean;
++  readonly floorMode: "settled" | "footer";
++  readonly hidden?: boolean;
++  readonly scrollContentRef: RefObject<HTMLDivElement | null>;
++}
++
++function getSafeStorage(): Storage | null {
++  if (typeof window === "undefined") return null;
++  try {
++    return window.localStorage;
++  } catch {
++    return null;
++  }
++}
++
++function resolveScrollViewport(contentEl: HTMLDivElement | null): HTMLElement | null {
++  if (!contentEl) return null;
++  return (
++    contentEl.closest<HTMLElement>("[data-slot=\"scroll-area-viewport\"]") ??
++    contentEl.querySelector<HTMLElement>("[data-slot=\"scroll-area-viewport\"]")
++  );
++}
++
++function usePrefersReducedMotion(): boolean {
++  const [reduced, setReduced] = useState<boolean>(() => {
++    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
++      return false;
++    }
++    return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
++  });
++
++  useEffect(() => {
++    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
++      return;
++    }
++    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
++    const onChange = (event: MediaQueryListEvent) => setReduced(event.matches);
++    setReduced(mq.matches);
++    mq.addEventListener("change", onChange);
++    return () => mq.removeEventListener("change", onChange);
++  }, []);
++
++  return reduced;
++}
++
++export const SidebarCoach = memo(function SidebarCoach({
++  hasWorkingThread,
++  hasAttentionThread,
++  floorMode,
++  hidden = false,
++  scrollContentRef,
++}: SidebarCoachProps) {
++  const [state, setState] = useState<CoachState>(() =>
++    createInitialCoachState(loadCoachPersistedState(getSafeStorage())),
++  );
++  const [frameIndex, setFrameIndex] = useState(0);
++  // Bumped by the wake timer every second of a countdown so the digits and the bar re-render.
++  const [, setCountdownTick] = useState(0);
++  const [floorOffsetPx, setFloorOffsetPx] = useState<number | null>(null);
++  const [settledHeaderPresent, setSettledHeaderPresent] = useState(false);
++  const anchorRef = useRef<HTMLDivElement | null>(null);
++  const stateRef = useRef<CoachState>(state);
++  stateRef.current = state;
++  const prefersReducedMotion = usePrefersReducedMotion();
++
++  useEffect(() => {
++    setState((prev) =>
++      syncWorkingSignal(prev, { hasWorkingThread, hasAttentionThread }, Date.now()),
++    );
++  }, [hasWorkingThread, hasAttentionThread]);
++
++  // Self-rearming wake timer so early monotonic setTimeout wakeups never stall transitions.
++  useEffect(() => {
++    let cancelled = false;
++    let timerId: number | null = null;
++
++    const scheduleNext = () => {
++      if (cancelled) return;
++      const delayMs = getNextCoachWakeDelayMs(stateRef.current, hasWorkingThread, Date.now());
++      if (delayMs === null) return;
++      timerId = window.setTimeout(() => {
++        if (cancelled) return;
++        const now = Date.now();
++        const prev = stateRef.current;
++        const next = tickCoachState(prev, { hasWorkingThread, hasAttentionThread }, now);
++        setCountdownTick((tick) => tick + 1);
++        if (next !== prev) {
++          stateRef.current = next;
++          setState(next);
++        } else {
++          // Fired a few ms early: re-schedule for the remaining delta.
++          scheduleNext();
++        }
++      }, delayMs + 16);
++    };
++
++    scheduleNext();
++    return () => {
++      cancelled = true;
++      if (timerId !== null) window.clearTimeout(timerId);
++    };
++  }, [
++    state.phase,
++    state.phaseEndsAt,
++    state.step,
++    state.stepEndsAt,
++    state.relanceExpiresAt,
++    state.pausedUntil,
++    state.recoveryUntil,
++    hasWorkingThread,
++    hasAttentionThread,
++  ]);
++
++  useEffect(() => {
++    saveCoachPersistedState(getSafeStorage(), state);
++  }, [state.pausedUntil, state.recoveryUntil, state.lastExerciseId, state.lastCategory, state.tally]);
++
++  // Completed Sets confirmed in another T3 Code window show up here too.
++  useEffect(() => {
++    if (typeof window === "undefined") return;
++    const onStorage = (event: StorageEvent) => {
++      if (event.key !== COACH_STORAGE_KEY) return;
++      const storedTally = loadCoachPersistedState(getSafeStorage())?.tally;
++      setState((prev) => {
++        const tally = pickLatestCompletedSetTally(prev.tally, storedTally);
++        return tally === prev.tally ? prev : { ...prev, tally };
++      });
++    };
++    window.addEventListener("storage", onStorage);
++    return () => window.removeEventListener("storage", onStorage);
++  }, []);
++
++  const spriteKey = getCoachSpriteKeyForState(state);
++  const animation = getCoachSpriteAnimation(spriteKey);
++  // During the Préparation Mamie holds the exercise's starting pose.
++  const holdsStartingPose = state.phase === "active" && state.step === "preparation";
++
++  useEffect(() => {
++    setFrameIndex(prefersReducedMotion ? animation.reducedMotionFrameIndex : 0);
++    if (holdsStartingPose || prefersReducedMotion || animation.frames.length <= 1) {
++      return;
++    }
++    const interval = window.setInterval(() => {
++      setFrameIndex((prev) => (prev + 1) % animation.frames.length);
++    }, animation.frameDurationMs);
++    return () => window.clearInterval(interval);
++  }, [animation, prefersReducedMotion, holdsStartingPose]);
++
++  useLayoutEffect(() => {
++    if (floorMode !== "settled" || hidden) {
++      setSettledHeaderPresent(false);
++      setFloorOffsetPx(null);
++      return;
++    }
++
++    const viewport = resolveScrollViewport(scrollContentRef.current);
++    if (!viewport) {
++      setSettledHeaderPresent(false);
++      setFloorOffsetPx(null);
++      return;
++    }
++
++    let resizeObserver: ResizeObserver | null = null;
++    let observedHeader: HTMLElement | null = null;
++
++    const measure = () => {
++      const settledHeader = viewport.querySelector<HTMLElement>(
++        "li[data-testid=\"sidebar-settled-header\"]",
++      );
++      if (settledHeader !== observedHeader && resizeObserver) {
++        if (observedHeader) resizeObserver.unobserve(observedHeader);
++        if (settledHeader) resizeObserver.observe(settledHeader);
++        observedHeader = settledHeader;
++      }
++
++      if (!settledHeader) {
++        setSettledHeaderPresent(false);
++        setFloorOffsetPx(null);
++        return;
++      }
++
++      const anchorRect = anchorRef.current?.getBoundingClientRect();
++      const baseBottom = anchorRect ? anchorRect.bottom : viewport.getBoundingClientRect().bottom;
++      const settledRect = settledHeader.getBoundingClientRect();
++      if (settledRect.height <= 0) {
++        setSettledHeaderPresent(false);
++        setFloorOffsetPx(null);
++        return;
++      }
++
++      const offset = Math.round(baseBottom - settledRect.top);
++      if (offset >= 0 && offset <= 80) {
++        setSettledHeaderPresent(true);
++        setFloorOffsetPx(offset);
++      } else {
++        setSettledHeaderPresent(false);
++        setFloorOffsetPx(null);
++      }
++    };
++
++    if (typeof ResizeObserver !== "undefined") {
++      resizeObserver = new ResizeObserver(measure);
++      resizeObserver.observe(viewport);
++      if (anchorRef.current) resizeObserver.observe(anchorRef.current);
++    }
++
++    const mutationObserver =
++      typeof MutationObserver !== "undefined" ? new MutationObserver(measure) : null;
++    mutationObserver?.observe(viewport, { childList: true, subtree: true });
++
++    measure();
++    return () => {
++      resizeObserver?.disconnect();
++      mutationObserver?.disconnect();
++    };
++  }, [floorMode, hidden, scrollContentRef]);
++
++  const activeFrame =
++    animation.frames[
++      holdsStartingPose
++        ? 0
++        : prefersReducedMotion
++          ? animation.reducedMotionFrameIndex
++          : frameIndex % animation.frames.length
++    ] ?? animation.frames[0]!;
++  const countdown = getCoachCountdown(state, Date.now());
++  const isRelance = countdown?.step === "relance";
++
++  const showBubble =
++    (state.phase === "active" || state.phase === "celebrating" || state.phase === "closing") &&
++    state.prompt !== null;
++
++  const isResting = state.phase === "idle" || state.phase === "arming";
++  const hoverId = useId();
++  // Refreshed when the napping coach is hovered/focused so « Aujourd'hui » follows the 4 a.m. rollover
++  // even if nothing re-rendered overnight.
++  const [summaryNow, setSummaryNow] = useState(() => Date.now());
++  const completedSets = getCompletedSetSummary(
++    state.tally,
++    state.phase === "celebrating" ? Date.now() : summaryNow,
++  );
++  const effectiveFloorMode: "settled" | "footer" =
++    floorMode === "settled" && settledHeaderPresent ? "settled" : "footer";
++
++  const handleSpriteClick = () => {
++    if (isResting) {
++      setState((prev) => wakeCoachManually(prev, Date.now()));
++    }
++  };
++
++  const floorStyle: CSSProperties | undefined =
++    effectiveFloorMode === "settled" && floorOffsetPx !== null
++      ? ({ "--t3c-coach-floor-offset": `${floorOffsetPx}px` } as CSSProperties)
++      : undefined;
++
++  const spriteAriaLabel = isResting
++    ? "Réveiller le Sidebar Coach pour un exercice"
++    : state.phase === "celebrating"
++      ? "Sidebar Coach : bravo !"
++      : state.phase === "closing"
++        ? "Sidebar Coach : fin de série"
++        : isRelance && state.exercise
++          ? `Sidebar Coach : ${state.exercise.name} terminé ? Clique sur Fait !`
++          : state.exercise
++          ? `Sidebar Coach : ${state.exercise.name} (${state.exercise.target})`
++          : "Sidebar Coach";
++
++  return (
++    <div
++      ref={anchorRef}
++      data-testid="sidebar-coach-anchor"
++      data-coach-hidden={hidden ? "true" : undefined}
++    >
++      <div
++        data-testid="sidebar-coach"
++        data-coach-phase={state.phase}
++        data-coach-step={state.phase === "active" ? (state.step ?? undefined) : undefined}
++        data-coach-floor={effectiveFloorMode}
++        data-coach-posture={getCoachPostureForState(state)}
++        style={floorStyle}
++      >
++        <button
++          type="button"
++          data-testid="sidebar-coach-sprite"
++          aria-label={spriteAriaLabel}
++          aria-describedby={isResting ? hoverId : undefined}
++          onMouseEnter={isResting ? () => setSummaryNow(Date.now()) : undefined}
++          onFocus={isResting ? () => setSummaryNow(Date.now()) : undefined}
++          onClick={handleSpriteClick}
++        >
++          <svg
++            viewBox={`0 0 ${activeFrame.width} ${activeFrame.height}`}
++            width={animation.displayWidthPx}
++            height={animation.displayHeightPx}
++            shapeRendering="crispEdges"
++            aria-hidden="true"
++          >
++            {activeFrame.rects.map((rect, idx) => (
++              <rect
++                key={idx}
++                x={rect.x}
++                y={rect.y}
++                width={rect.w}
++                height={rect.h}
++                fill={rect.fill}
++              />
++            ))}
++          </svg>
++        </button>
++
++        {isResting ? (
++          <div id={hoverId} data-testid="sidebar-coach-hover" role="tooltip">
++            {getCompletedSetHoverLines(completedSets).map((line) => (
++              <p key={line}>{line}</p>
++            ))}
++          </div>
++        ) : null}
++
++        {showBubble ? (
++          <div data-testid="sidebar-coach-bubble" role="status" aria-live="polite">
++            {state.phase === "active" && state.exercise ? (
++              <div data-testid="sidebar-coach-header">
++                <span data-testid="sidebar-coach-exercise-name">{state.exercise.name}</span>
++                {countdown?.step === "preparation" ? (
++                  <span data-testid="sidebar-coach-preparation">{countdown.label}</span>
++                ) : countdown?.step === "set" ? (
++                  // Hidden from the live region: it changes every second.
++                  <span data-testid="sidebar-coach-target" aria-hidden="true">
++                    {formatChronoDeSerieLine(state.exercise, countdown.remainingSeconds)}
++                  </span>
++                ) : (
++                  <span data-testid="sidebar-coach-target">{state.exercise.target}</span>
++                )}
++              </div>
++            ) : null}
++            {countdown?.step === "set" ? (
++              <div
++                data-testid="sidebar-coach-progress"
++                aria-hidden="true"
++                style={{ "--t3c-coach-progress": String(countdown.progress) } as CSSProperties}
++              >
++                <span />
++              </div>
++            ) : null}
++            <p data-testid="sidebar-coach-prompt">{state.prompt}</p>
++            {state.phase === "celebrating" ? (
++              <p data-testid="sidebar-coach-counter">
++                {formatCompletedSetCounterLine(completedSets)}
++              </p>
++            ) : null}
++            {state.phase === "active" ? (
++              <div data-testid="sidebar-coach-controls">
++                {isRelance ? (
++                  <button
++                    type="button"
++                    data-testid="sidebar-coach-btn-done"
++                    onClick={() =>
++                      setState((prev) =>
++                        completeCoachExercise(
++                          prev,
++                          Date.now(),
++                          Math.random,
++                          loadCoachPersistedState(getSafeStorage())?.tally,
++                        ),
++                      )
++                    }
++                  >
++                    Fait !
++                  </button>
++                ) : null}
++                <button
++                  type="button"
++                  data-testid="sidebar-coach-btn-next"
++                  onClick={() => setState((prev) => nextCoachExercise(prev, Date.now()))}
++                >
++                  Autre
++                </button>
++                <button
++                  type="button"
++                  data-testid="sidebar-coach-btn-pause"
++                  onClick={() => setState((prev) => pauseCoach(prev, Date.now()))}
++                >
++                  Pause
++                </button>
++              </div>
++            ) : null}
++          </div>
++        ) : null}
++      </div>
++    </div>
++  );
++});
+diff --git a/apps/web/src/components/sidebar/sidebarCoach.css b/apps/web/src/components/sidebar/sidebarCoach.css
+new file mode 100644
+index 00000000..46a5cd38
+--- /dev/null
++++ b/apps/web/src/components/sidebar/sidebarCoach.css
+@@ -0,0 +1,477 @@
++/* Sidebar Coach: 2x-detailed 8-bit pixel-art fitness companion ("Mamie Gym Tonique") standing on the Settled floor line */
++[data-slot="sidebar"] [data-testid="sidebar-coach-anchor"] {
++  position: relative;
++  width: 100%;
++  height: 0;
++  overflow: visible;
++  pointer-events: none;
++  z-index: 30;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach-anchor"][data-coach-hidden="true"],
++[data-slot="sidebar"][data-collapsible="icon"][data-state="collapsed"] [data-testid="sidebar-coach-anchor"] {
++  display: none !important;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach"] {
++  position: absolute;
++  left: 0;
++  right: 0;
++  bottom: var(--t3c-coach-floor-offset, 0px);
++  display: flex;
++  align-items: flex-end;
++  gap: 6px;
++  padding: 0 6px;
++  pointer-events: none;
++  user-select: none;
++  box-sizing: border-box;
++  max-width: 100%;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach"][data-coach-floor="settled"] {
++  bottom: var(--t3c-coach-floor-offset, 2rem);
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach"][data-coach-floor="footer"] {
++  bottom: 0px;
++}
++
++/* Sprite button anchored flush to the floor baseline (line-height: 0 eliminates descender gap) */
++[data-slot="sidebar"] [data-testid="sidebar-coach-sprite"] {
++  position: relative;
++  display: inline-flex;
++  align-items: flex-end;
++  justify-content: center;
++  flex: 0 0 auto;
++  padding: 0;
++  margin: 0;
++  border: 0;
++  background: transparent;
++  line-height: 0;
++  cursor: pointer;
++  pointer-events: auto;
++  outline: none;
++  -webkit-tap-highlight-color: transparent;
++  transition: filter 120ms ease;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach"]:not([data-coach-phase="idle"]):not([data-coach-phase="arming"]) [data-testid="sidebar-coach-sprite"] {
++  cursor: default;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach-sprite"]:hover,
++[data-slot="sidebar"] [data-testid="sidebar-coach-sprite"]:focus-visible {
++  filter: brightness(1.08);
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach-sprite"]:focus-visible {
++  outline: 2px solid #ff2e88;
++  outline-offset: 2px;
++  border-radius: 2px;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach-sprite"] svg {
++  display: block;
++  image-rendering: pixelated;
++  shape-rendering: crispEdges;
++}
++
++/* 8-bit bubble palette shared by the exercise bubble and the napping hover bubble */
++[data-slot="sidebar"] :is([data-testid="sidebar-coach-bubble"], [data-testid="sidebar-coach-hover"]) {
++  --t3c-coach-bubble-bg: #ffffff;
++  --t3c-coach-bubble-fg: #18181b;
++  --t3c-coach-bubble-muted: #52525b;
++  --t3c-coach-bubble-border: #27272a;
++  --t3c-coach-bubble-shadow: rgba(24, 24, 27, 0.22);
++  --t3c-coach-accent: #d91b6b;
++  --t3c-coach-badge-bg: #fdf2f8;
++  --t3c-coach-badge-border: #f9a8d4;
++  --t3c-coach-btn-bg: #f4f4f5;
++  --t3c-coach-btn-hover: #e4e4e7;
++  --t3c-coach-btn-done-bg: #dcfce7;
++  --t3c-coach-btn-done-hover: #bbf7d0;
++  --t3c-coach-btn-done-fg: #166534;
++  --t3c-coach-btn-done-border: #86efac;
++}
++
++/* Opaque 8-bit pixel speech bubble to the right of the coach */
++[data-slot="sidebar"] [data-testid="sidebar-coach-bubble"] {
++  position: relative;
++  flex: 1 1 auto;
++  min-width: 0;
++  max-width: 100%;
++  margin-bottom: 5px;
++  padding: 5px 6px 6px;
++  background: var(--t3c-coach-bubble-bg);
++  color: var(--t3c-coach-bubble-fg);
++  border: 2px solid var(--t3c-coach-bubble-border);
++  border-radius: 2px;
++  box-shadow: 2px 2px 0 var(--t3c-coach-bubble-shadow);
++  pointer-events: auto;
++  box-sizing: border-box;
++  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
++}
++
++.dark [data-slot="sidebar"] :is([data-testid="sidebar-coach-bubble"], [data-testid="sidebar-coach-hover"]) {
++  --t3c-coach-bubble-bg: #141418;
++  --t3c-coach-bubble-fg: #f4f4f5;
++  --t3c-coach-bubble-muted: #a1a1aa;
++  --t3c-coach-bubble-border: #52525b;
++  --t3c-coach-bubble-shadow: rgba(0, 0, 0, 0.72);
++  --t3c-coach-accent: #ff5ca8;
++  --t3c-coach-badge-bg: rgba(255, 46, 136, 0.16);
++  --t3c-coach-badge-border: rgba(255, 92, 168, 0.45);
++  --t3c-coach-btn-bg: #27272a;
++  --t3c-coach-btn-hover: #3f3f46;
++  --t3c-coach-btn-done-bg: rgba(52, 211, 153, 0.18);
++  --t3c-coach-btn-done-hover: rgba(52, 211, 153, 0.3);
++  --t3c-coach-btn-done-fg: #6ee7b7;
++  --t3c-coach-btn-done-border: rgba(52, 211, 153, 0.45);
++}
++
++/* Left-pointing 8-bit speech bubble tail aimed toward the coach */
++[data-slot="sidebar"] [data-testid="sidebar-coach-bubble"]::before {
++  content: "";
++  position: absolute;
++  left: -6px;
++  bottom: 7px;
++  width: 0;
++  height: 0;
++  border-top: 5px solid transparent;
++  border-bottom: 5px solid transparent;
++  border-right: 6px solid var(--t3c-coach-bubble-border);
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach-bubble"]::after {
++  content: "";
++  position: absolute;
++  left: -3px;
++  bottom: 9px;
++  width: 0;
++  height: 0;
++  border-top: 3px solid transparent;
++  border-bottom: 3px solid transparent;
++  border-right: 4px solid var(--t3c-coach-bubble-bg);
++}
++
++/* Floor exercises (pushups, plank, mountain climbers): the coach lies ~120px wide along the
++   floor line, so the bubble stacks above the coach with a downward tail instead of squeezing right */
++[data-slot="sidebar"] [data-testid="sidebar-coach"][data-coach-posture="floor"] {
++  flex-direction: column-reverse;
++  align-items: flex-start;
++  gap: 8px;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach"][data-coach-posture="floor"] [data-testid="sidebar-coach-bubble"] {
++  flex: 0 1 auto;
++  width: 100%;
++  max-width: 220px;
++  margin-bottom: 0;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach"][data-coach-posture="floor"] [data-testid="sidebar-coach-bubble"]::before {
++  left: 18px;
++  bottom: -8px;
++  border-top: 6px solid var(--t3c-coach-bubble-border);
++  border-bottom: 0;
++  border-left: 5px solid transparent;
++  border-right: 5px solid transparent;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach"][data-coach-posture="floor"] [data-testid="sidebar-coach-bubble"]::after {
++  left: 20px;
++  bottom: -4px;
++  border-top: 4px solid var(--t3c-coach-bubble-bg);
++  border-bottom: 0;
++  border-left: 3px solid transparent;
++  border-right: 3px solid transparent;
++}
++
++/* The target badge (« 10 reps · 18 s ») wraps under the exercise name rather than
++   squeezing it into an ellipsis in a narrow Sidebar */
++[data-slot="sidebar"] [data-testid="sidebar-coach-header"] {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 2px 4px;
++  margin-bottom: 2px;
++  min-width: 0;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach-exercise-name"] {
++  font-size: 10px;
++  font-weight: 700;
++  line-height: 1.2;
++  text-transform: uppercase;
++  letter-spacing: 0.02em;
++  color: var(--t3c-coach-accent);
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++  min-width: 0;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach-target"] {
++  flex: 0 0 auto;
++  font-size: 9.5px;
++  font-weight: 700;
++  line-height: 1.1;
++  padding: 1px 4px;
++  border-radius: 2px;
++  border: 1px solid var(--t3c-coach-badge-border);
++  background: var(--t3c-coach-badge-bg);
++  color: var(--t3c-coach-accent);
++  white-space: nowrap;
++}
++
++/* Préparation: big pixel « 3 », « 2 », « 1 », « Partez ! » in place of the target badge */
++[data-slot="sidebar"] [data-testid="sidebar-coach-preparation"] {
++  flex: 0 0 auto;
++  font-size: 20px;
++  font-weight: 800;
++  line-height: 1;
++  letter-spacing: 0.02em;
++  color: var(--t3c-coach-accent);
++  white-space: nowrap;
++  text-shadow: 1px 1px 0 var(--t3c-coach-badge-border);
++}
++
++/* Chrono de série: chunky pixel bar that empties as the seconds go by */
++[data-slot="sidebar"] [data-testid="sidebar-coach-progress"] {
++  position: relative;
++  height: 6px;
++  margin: 1px 0 3px;
++  border: 1px solid var(--t3c-coach-bubble-border);
++  border-radius: 0;
++  background: var(--t3c-coach-badge-bg);
++  box-sizing: border-box;
++  overflow: hidden;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach-progress"] > span {
++  display: block;
++  height: 100%;
++  width: calc(var(--t3c-coach-progress, 1) * 100%);
++  background: repeating-linear-gradient(
++    90deg,
++    var(--t3c-coach-accent) 0 4px,
++    var(--t3c-coach-badge-border) 4px 5px
++  );
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach-prompt"] {
++  margin: 0;
++  font-size: 11px;
++  line-height: 1.3;
++  color: var(--t3c-coach-bubble-fg);
++  display: -webkit-box;
++  /* Up to 5 lines: next to the 80px-wide standing coach the bubble is only ~130px wide at 240px,
++     and 5 lines still stay shorter than the 100px-tall sprite */
++  -webkit-line-clamp: 5;
++  -webkit-box-orient: vertical;
++  overflow: hidden;
++  word-break: break-word;
++}
++
++/* Completed Set counter line under the celebration (« 3e série aujourd'hui · 42 en tout ») */
++[data-slot="sidebar"] [data-testid="sidebar-coach-counter"] {
++  margin: 3px 0 0;
++  font-size: 9.5px;
++  font-weight: 400;
++  line-height: 1.25;
++  letter-spacing: 0.01em;
++  color: var(--t3c-coach-bubble-muted);
++  word-break: break-word;
++}
++
++/* Pixel hover bubble with the Completed Set tally, shown only while the coach naps.
++   It sits to the right of the 80px-wide napping sprite and never takes pointer events,
++   so the sprite stays clickable and the Thread Rows underneath keep their clicks. */
++[data-slot="sidebar"] [data-testid="sidebar-coach-hover"] {
++  display: none;
++  position: absolute;
++  left: 94px;
++  bottom: 12px;
++  max-width: calc(100% - 100px);
++  padding: 4px 6px 5px;
++  background: var(--t3c-coach-bubble-bg);
++  color: var(--t3c-coach-bubble-fg);
++  border: 2px solid var(--t3c-coach-bubble-border);
++  border-radius: 2px;
++  box-shadow: 2px 2px 0 var(--t3c-coach-bubble-shadow);
++  box-sizing: border-box;
++  pointer-events: none;
++  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
++  z-index: 1;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach-sprite"]:hover + [data-testid="sidebar-coach-hover"],
++[data-slot="sidebar"] [data-testid="sidebar-coach-sprite"]:focus-visible + [data-testid="sidebar-coach-hover"] {
++  display: block;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach-hover"] p {
++  margin: 0;
++  font-size: 10.5px;
++  line-height: 1.3;
++  word-break: break-word;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach-hover"] p:last-child:not(:first-child) {
++  margin-top: 2px;
++  font-weight: 700;
++  color: var(--t3c-coach-accent);
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach-hover"]::before {
++  content: "";
++  position: absolute;
++  left: -6px;
++  bottom: 7px;
++  border-top: 5px solid transparent;
++  border-bottom: 5px solid transparent;
++  border-right: 6px solid var(--t3c-coach-bubble-border);
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach-hover"]::after {
++  content: "";
++  position: absolute;
++  left: -3px;
++  bottom: 9px;
++  border-top: 3px solid transparent;
++  border-bottom: 3px solid transparent;
++  border-right: 4px solid var(--t3c-coach-bubble-bg);
++}
++
++/* Hover / focus-revealed mini controls (Fait ! / Autre / Pause) */
++[data-slot="sidebar"] [data-testid="sidebar-coach-controls"] {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 3px;
++  max-height: 0;
++  opacity: 0;
++  margin-top: 0;
++  overflow: hidden;
++  pointer-events: none;
++  transition: opacity 140ms ease, max-height 140ms ease, margin-top 140ms ease;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach"]:hover [data-testid="sidebar-coach-controls"],
++[data-slot="sidebar"] [data-testid="sidebar-coach"]:focus-within [data-testid="sidebar-coach-controls"] {
++  max-height: 52px;
++  opacity: 1;
++  margin-top: 5px;
++  pointer-events: auto;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach-controls"] button {
++  appearance: none;
++  flex: 0 0 auto;
++  padding: 2px 4px;
++  border: 1px solid var(--t3c-coach-bubble-border);
++  border-radius: 2px;
++  background: var(--t3c-coach-btn-bg);
++  color: var(--t3c-coach-bubble-fg);
++  font-family: inherit;
++  font-size: 9px;
++  font-weight: 700;
++  line-height: 1.2;
++  cursor: pointer;
++  white-space: nowrap;
++  transition: background-color 110ms ease;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach-controls"] button:hover {
++  background: var(--t3c-coach-btn-hover);
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach-controls"] button:focus-visible {
++  background: var(--t3c-coach-btn-hover);
++  outline: 2px solid var(--t3c-coach-accent);
++  outline-offset: 1px;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach-controls"] button[data-testid="sidebar-coach-btn-done"] {
++  background: var(--t3c-coach-btn-done-bg);
++  color: var(--t3c-coach-btn-done-fg);
++  border-color: var(--t3c-coach-btn-done-border);
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach-controls"] button[data-testid="sidebar-coach-btn-done"]:hover,
++[data-slot="sidebar"] [data-testid="sidebar-coach-controls"] button[data-testid="sidebar-coach-btn-done"]:focus-visible {
++  background: var(--t3c-coach-btn-done-hover);
++}
++
++/* Relance: the Chrono de série is over, so the controls show without hover and « Fait ! »
++   becomes the bright primary button with a gentle stepped 8-bit blink */
++[data-slot="sidebar"] [data-testid="sidebar-coach"][data-coach-step="relance"] [data-testid="sidebar-coach-controls"] {
++  max-height: 52px;
++  opacity: 1;
++  margin-top: 5px;
++  pointer-events: auto;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach"][data-coach-step="relance"] [data-testid="sidebar-coach-controls"] button[data-testid="sidebar-coach-btn-done"] {
++  padding: 2px 6px;
++  font-size: 10.5px;
++  font-weight: 800;
++  background: var(--t3c-coach-accent);
++  color: #ffffff;
++  border-color: var(--t3c-coach-bubble-border);
++  box-shadow: 1px 1px 0 var(--t3c-coach-bubble-border);
++  animation: t3c-coach-done-blink 1.2s steps(1, end) infinite;
++}
++
++[data-slot="sidebar"] [data-testid="sidebar-coach"][data-coach-step="relance"] [data-testid="sidebar-coach-controls"] button[data-testid="sidebar-coach-btn-done"]:hover,
++[data-slot="sidebar"] [data-testid="sidebar-coach"][data-coach-step="relance"] [data-testid="sidebar-coach-controls"] button[data-testid="sidebar-coach-btn-done"]:focus-visible {
++  background: var(--t3c-coach-accent);
++  filter: brightness(1.12);
++  animation-play-state: paused;
++}
++
++@keyframes t3c-coach-done-blink {
++  0%,
++  60% {
++    box-shadow: 1px 1px 0 var(--t3c-coach-bubble-border);
++    filter: none;
++  }
++  60.01%,
++  100% {
++    box-shadow: 1px 1px 0 var(--t3c-coach-bubble-border), 0 0 0 2px var(--t3c-coach-badge-border);
++    filter: brightness(1.15);
++  }
++}
++
++@media (prefers-reduced-motion: reduce) {
++  [data-slot="sidebar"] [data-testid="sidebar-coach-sprite"],
++  [data-slot="sidebar"] [data-testid="sidebar-coach-controls"],
++  [data-slot="sidebar"] [data-testid="sidebar-coach-controls"] button,
++  [data-slot="sidebar"] [data-testid="sidebar-coach"][data-coach-step="relance"] [data-testid="sidebar-coach-controls"] button[data-testid="sidebar-coach-btn-done"] {
++    transition: none !important;
++    animation: none !important;
++  }
++}
++
++/* Sol de Mamie : la section « Settled » repliée reste collée en bas de la barre latérale */
++[data-slot="sidebar"] [data-slot="scroll-area-viewport"] [data-slot="sidebar-group"]:has(> ul[role="presentation"] > li[data-testid="sidebar-settled-header"]):not(:has(li[data-sidebar-section="settled"], li > [data-sidebar-row^="group:settled:"])) {
++  padding-bottom: 0 !important;
++}
++
++[data-slot="sidebar"] [data-slot="scroll-area-viewport"] ul[role="presentation"]:has(> li[data-testid="sidebar-settled-header"]):not(:has(> li[data-sidebar-section="settled"], > li > [data-sidebar-row^="group:settled:"])) {
++  flex: 1 0 auto !important;
++  height: auto !important;
++  min-height: 100% !important;
++  padding-bottom: 0 !important;
++}
++
++[data-slot="sidebar"] [data-slot="scroll-area-viewport"] ul[role="presentation"]:not(:has(> li[data-sidebar-section="settled"], > li > [data-sidebar-row^="group:settled:"])) > li[data-testid="sidebar-settled-header"] {
++  position: sticky !important;
++  top: calc(100% - 2rem) !important;
++  bottom: 0 !important;
++  z-index: 25 !important;
++  margin-top: 0 !important;
++  background: var(--sidebar);
++  border-top: 1px solid var(--sidebar-border);
++}
+diff --git a/apps/web/src/components/sidebar/sidebarCoachCore.ts b/apps/web/src/components/sidebar/sidebarCoachCore.ts
+new file mode 100644
+index 00000000..0d7506b4
+--- /dev/null
++++ b/apps/web/src/components/sidebar/sidebarCoachCore.ts
+@@ -0,0 +1,830 @@
++export type ExerciseId =
++  | "squats"
++  | "lunges"
++  | "calf-raises"
++  | "pushups"
++  | "shadow-boxing"
++  | "arm-circles"
++  | "plank"
++  | "standing-crunches"
++  | "jumping-jacks"
++  | "mountain-climbers"
++  | "back-shoulder-stretch";
++
++export type ExerciseCategory = "legs" | "upper" | "core" | "cardio" | "mobility";
++export type ExercisePosture = "standing" | "floor";
++export type CoachPhase = "idle" | "arming" | "active" | "celebrating" | "closing";
++export type CoachTrigger = "auto" | "manual";
++export type CoachClosingReason = "done" | "needs-attention";
++/** Step of an active exercise: Préparation (3-2-1 Partez !), Chrono de série, then Relance. */
++export type CoachActiveStep = "preparation" | "set" | "relance";
++export type PreparationLabel = "3" | "2" | "1" | "Partez !";
++
++/** What the bubble shows of the countdown at a given instant. */
++export type CoachCountdown =
++  | { readonly step: "preparation"; readonly label: PreparationLabel }
++  | { readonly step: "set"; readonly remainingSeconds: number; readonly progress: number }
++  | { readonly step: "relance" };
++
++export interface CoachExercise {
++  readonly id: ExerciseId;
++  readonly name: string;
++  readonly target: string;
++  /** Length of the Chrono de série, rep-based exercises included. */
++  readonly durationMs: number;
++  readonly category: ExerciseCategory;
++  readonly posture: ExercisePosture;
++  readonly prompts: readonly string[];
++}
++
++export interface CoachWorkingSignal {
++  readonly hasWorkingThread: boolean;
++  readonly hasAttentionThread: boolean;
++}
++
++/** Count of one exercise's Completed Sets (clicks on « Fait ! »). */
++export interface CompletedSetExerciseCount {
++  readonly count: number;
++  readonly lastCompletedAt: number;
++}
++
++/** Running tally of Completed Sets; it only ever grows. */
++export interface CompletedSetTally {
++  readonly total: number;
++  /** Coach day (local date, rolling over at 4 a.m.) that `today` counts, as YYYY-MM-DD. */
++  readonly dayKey: string | null;
++  readonly today: number;
++  readonly byExercise: Readonly<Partial<Record<ExerciseId, CompletedSetExerciseCount>>>;
++}
++
++export interface CompletedSetSummary {
++  readonly total: number;
++  readonly today: number;
++  /** French ordinal of today's count: « 1re », « 2e », « 3e »… */
++  readonly todayOrdinal: string;
++  readonly favorite: { readonly exercise: CoachExercise; readonly count: number } | null;
++}
++
++export interface CoachPersistedState {
++  readonly pausedUntil: number | null;
++  readonly recoveryUntil: number | null;
++  readonly lastExerciseId: ExerciseId | null;
++  readonly lastCategory: ExerciseCategory | null;
++  readonly tally: CompletedSetTally;
++}
++
++export interface CoachState {
++  readonly phase: CoachPhase;
++  readonly trigger: CoachTrigger | null;
++  readonly exercise: CoachExercise | null;
++  readonly prompt: string | null;
++  readonly closingReason: CoachClosingReason | null;
++  readonly phaseEndsAt: number | null;
++  /** Countdown step while `phase` is `active`, otherwise null. */
++  readonly step: CoachActiveStep | null;
++  /** End of the Préparation or of the Chrono de série; null during the Relance. */
++  readonly stepEndsAt: number | null;
++  /**
++   * When an automatically started Relance gives up (60 s after no thread is Working any more);
++   * null while a thread is Working, for a manual wake, and outside the Relance.
++   */
++  readonly relanceExpiresAt: number | null;
++  readonly pausedUntil: number | null;
++  readonly recoveryUntil: number | null;
++  readonly lastExerciseId: ExerciseId | null;
++  readonly lastCategory: ExerciseCategory | null;
++  readonly lastPrompt: string | null;
++  readonly tally: CompletedSetTally;
++}
++
++export const COACH_ARMING_DELAY_MS = 3_500;
++/** 3, 2, 1 then « Partez ! », one second each. */
++export const COACH_PREPARATION_MS = 4_000;
++/** An automatically started Relance waits this long once no thread is Working any more. */
++export const COACH_RELANCE_EXPIRY_MS = 60_000;
++export const COACH_CELEBRATING_MS = 4_000;
++export const COACH_CLOSING_MS = 4_000;
++export const COACH_RECOVERY_COOLDOWN_MS = 2 * 60_000;
++export const COACH_PAUSE_DURATION_MS = 30 * 60_000;
++export const COACH_STORAGE_KEY = "t3custom.sidebarCoach.v1";
++/** The coach day rolls over at 4 a.m. local time, so late-night sets count for the evening. */
++export const COACH_DAY_ROLLOVER_HOUR = 4;
++
++export const EMPTY_COMPLETED_SET_TALLY: CompletedSetTally = {
++  total: 0,
++  dayKey: null,
++  today: 0,
++  byExercise: {},
++};
++
++export const COACH_EXERCISES: readonly CoachExercise[] = [
++  {
++    id: "squats",
++    name: "Squats",
++    target: "10 reps",
++    durationMs: 25_000,
++    category: "legs",
++    posture: "standing",
++    prompts: [
++      "Allez mon poussin, 10 squats pendant que l'ordi mouline !",
++      "Plie les genoux, j'en fais 30 avant mon thé.",
++      "L'ordi cogite ? Assieds-toi sur une chaise imaginaire !",
++    ],
++  },
++  {
++    id: "lunges",
++    name: "Fentes alternées",
++    target: "10 reps",
++    durationMs: 30_000,
++    category: "legs",
++    posture: "standing",
++    prompts: [
++      "Un grand pas en avant, et tiens-toi droit !",
++      "Une jambe, puis l'autre : tranquille, mais sans lambiner.",
++      "Gauche, droite, gauche… on marche au pas, mon chou !",
++    ],
++  },
++  {
++    id: "calf-raises",
++    name: "Mollets sur pointes",
++    target: "15 reps",
++    durationMs: 20_000,
++    category: "legs",
++    posture: "standing",
++    prompts: [
++      "Sur la pointe des pieds, comme pour la boîte à biscuits !",
++      "15 fois sur les pointes, mon lapin, et on ne triche pas.",
++      "Monte, descends, plus régulier que ma pendule !",
++    ],
++  },
++  {
++    id: "pushups",
++    name: "Pompes au sol",
++    target: "8 reps",
++    durationMs: 20_000,
++    category: "upper",
++    posture: "floor",
++    prompts: [
++      "8 pompes, mon grand. Même mon déambulateur descend plus bas.",
++      "Le nez au ras du parquet, et on remonte !",
++      "Allez, du nerf ! C'est pas la mer à boire.",
++    ],
++  },
++  {
++    id: "shadow-boxing",
++    name: "Shadow boxing",
++    target: "15 s",
++    durationMs: 15_000,
++    category: "upper",
++    posture: "standing",
++    prompts: [
++      "Un direct, un crochet ! Le bogue n'a qu'à bien se tenir.",
++      "15 s de boxe : j'ai appris ça au club du jeudi.",
++      "Garde haute, mon trésor, on ne se laisse pas faire !",
++    ],
++  },
++  {
++    id: "arm-circles",
++    name: "Cercles de bras",
++    target: "15 s",
++    durationMs: 15_000,
++    category: "upper",
++    posture: "standing",
++    prompts: [
++      "Fais tourner les bras comme les ailes d'un moulin !",
++      "Fais des moulinets, ça décoince les épaules !",
++      "Dérouille-moi ces épaules, tu m'en diras des nouvelles.",
++    ],
++  },
++  {
++    id: "plank",
++    name: "Planche au sol",
++    target: "20 s",
++    durationMs: 20_000,
++    category: "core",
++    posture: "floor",
++    prompts: [
++      "20 s de planche, droite comme un i !",
++      "Tiens bon, mon canard, ça ne mange pas de pain.",
++      "Serre le ventre, Mamie te surveille par-dessus ses lunettes !",
++    ],
++  },
++  {
++    id: "standing-crunches",
++    name: "Genoux-coudes croisés",
++    target: "12 reps",
++    durationMs: 25_000,
++    category: "core",
++    posture: "standing",
++    prompts: [
++      "Coude au genou, comme au cours d'aquagym !",
++      "Un coup à gauche, un coup à droite, et on souffle.",
++      "Des abdos en béton pendant que l'ordi tricote.",
++    ],
++  },
++  {
++    id: "jumping-jacks",
++    name: "Jumping jacks",
++    target: "15 reps",
++    durationMs: 20_000,
++    category: "cardio",
++    posture: "standing",
++    prompts: [
++      "Fais l'étoile, mon petit ! Le sport, ça conserve.",
++      "15 sauts, comme devant Gym Tonic le dimanche matin !",
++      "Hop, hop, hop ! On fait battre le palpitant.",
++    ],
++  },
++  {
++    id: "mountain-climbers",
++    name: "Mountain climbers",
++    target: "12 reps",
++    durationMs: 20_000,
++    category: "cardio",
++    posture: "floor",
++    prompts: [
++      "Grimpe, mon chou, c'est l'ascension du mont Ventoux !",
++      "12 pas au sol, et sans renverser le thé.",
++      "Cours sur place ! Moi, je cours après le bus tous les jours.",
++    ],
++  },
++  {
++    id: "back-shoulder-stretch",
++    name: "Étirement dos & épaules",
++    target: "15 s",
++    durationMs: 15_000,
++    category: "mobility",
++    posture: "standing",
++    prompts: [
++      "Déplie-moi ce dos de crevette, voyons !",
++      "Lève les bras au ciel et respire un bon coup !",
++      "15 s d'étirement : ta nuque te dira merci.",
++    ],
++  },
++];
++
++export const COACH_CELEBRATION_PROMPTS: readonly string[] = [
++  "Bravo mon poussin ! Mamie est fière de toi.",
++  "Série terminée ! Tu as bien mérité un petit biscuit.",
++  "Magnifique ! Je n'aurais pas fait mieux à ton âge.",
++  "Très bien ! Deux minutes pour souffler, et un verre d'eau.",
++];
++
++/** Relance lines: once the Chrono de série is over, Mamie invites the click on « Fait ! ». */
++export const COACH_RELANCE_PROMPTS: readonly string[] = [
++  "Alors mon poussin, c'est fait ?",
++  "Toc toc ! Cette série, on la valide ?",
++  "J'ai compté avec toi… c'est bon pour Mamie ?",
++  "Fini ? Un petit clic sur « Fait ! » et on file au thé.",
++];
++
++export const COACH_CLOSING_DONE_PROMPTS: readonly string[] = [
++  "C'est fini là-haut ! Termine ta série et file, mon chou.",
++  "Le travail est fait ! Belle énergie, à tout à l'heure.",
++  "C'est prêt ! Mamie retourne faire sa sieste.",
++];
++
++export const COACH_CLOSING_ATTENTION_PROMPTS: readonly string[] = [
++  "On te demande ! Finis ta série et va répondre.",
++  "L'agent attend ton accord, file !",
++  "On range les baskets : un fil attend ta réponse, mon trésor.",
++];
++
++function pickRandomItem<T>(items: readonly T[], random: () => number, avoid?: T | null): T {
++  const filtered = avoid != null && items.length > 1 ? items.filter((item) => item !== avoid) : items;
++  const pool = filtered.length > 0 ? filtered : items;
++  const raw = random();
++  const clamped = Number.isFinite(raw) ? Math.min(Math.max(raw, 0), 0.999999999) : 0;
++  const index = Math.floor(clamped * pool.length);
++  return pool[index] ?? pool[0]!;
++}
++
++/**
++ * Fixed Exercise Cycle: Mamie always walks the exercises in this order so that
++ * two consecutive exercises never train the same body part (wrap-around included).
++ */
++export const COACH_EXERCISE_CYCLE: readonly ExerciseId[] = [
++  "squats",
++  "pushups",
++  "plank",
++  "jumping-jacks",
++  "back-shoulder-stretch",
++  "lunges",
++  "shadow-boxing",
++  "standing-crunches",
++  "mountain-climbers",
++  "calf-raises",
++  "arm-circles",
++];
++
++const EXERCISES_BY_ID = new Map<ExerciseId, CoachExercise>(COACH_EXERCISES.map((ex) => [ex.id, ex]));
++
++export function nextExerciseInCycle(lastExerciseId: ExerciseId | null): CoachExercise {
++  const lastIndex = lastExerciseId == null ? -1 : COACH_EXERCISE_CYCLE.indexOf(lastExerciseId);
++  const nextId = COACH_EXERCISE_CYCLE[(lastIndex + 1) % COACH_EXERCISE_CYCLE.length]!;
++  return EXERCISES_BY_ID.get(nextId) ?? COACH_EXERCISES[0]!;
++}
++
++export function createInitialCoachState(persisted?: CoachPersistedState | null): CoachState {
++  return {
++    phase: "idle",
++    trigger: null,
++    exercise: null,
++    prompt: null,
++    closingReason: null,
++    phaseEndsAt: null,
++    step: null,
++    stepEndsAt: null,
++    relanceExpiresAt: null,
++    pausedUntil: persisted?.pausedUntil ?? null,
++    recoveryUntil: persisted?.recoveryUntil ?? null,
++    lastExerciseId: persisted?.lastExerciseId ?? null,
++    lastCategory: persisted?.lastCategory ?? null,
++    lastPrompt: null,
++    tally: persisted?.tally ?? EMPTY_COMPLETED_SET_TALLY,
++  };
++}
++
++/** Local coach day (YYYY-MM-DD) for a timestamp, rolling over at 4 a.m. */
++export function getCoachDayKey(now: number): string {
++  const shifted = new Date(now);
++  shifted.setHours(shifted.getHours() - COACH_DAY_ROLLOVER_HOUR);
++  const month = String(shifted.getMonth() + 1).padStart(2, "0");
++  const day = String(shifted.getDate()).padStart(2, "0");
++  return `${shifted.getFullYear()}-${month}-${day}`;
++}
++
++/**
++ * The tally only ever grows, so of two copies (this window's memory and what another window
++ * stored meanwhile) the one with the larger total is the most recent superset.
++ */
++export function pickLatestCompletedSetTally(
++  local: CompletedSetTally,
++  stored: CompletedSetTally | null | undefined,
++): CompletedSetTally {
++  return stored && stored.total > local.total ? stored : local;
++}
++
++/** Records one Completed Set of `exerciseId` at `now`. */
++export function recordCompletedSet(
++  tally: CompletedSetTally,
++  exerciseId: ExerciseId,
++  now: number,
++): CompletedSetTally {
++  const dayKey = getCoachDayKey(now);
++  const previous = tally.byExercise[exerciseId];
++  return {
++    total: tally.total + 1,
++    dayKey,
++    today: tally.dayKey === dayKey ? tally.today + 1 : 1,
++    byExercise: {
++      ...tally.byExercise,
++      [exerciseId]: { count: (previous?.count ?? 0) + 1, lastCompletedAt: now },
++    },
++  };
++}
++
++/** Counter line under the celebration, e.g. « 3e série aujourd'hui · 42 en tout ». */
++export function formatCompletedSetCounterLine(summary: CompletedSetSummary): string {
++  return `${summary.todayOrdinal} série aujourd'hui · ${summary.total} en tout`;
++}
++
++/** Lines of the pixel bubble shown when hovering the napping coach. */
++export function getCompletedSetHoverLines(summary: CompletedSetSummary): readonly string[] {
++  if (summary.total === 0) {
++    return ["Pas encore de série, mon poussin. Clique pour commencer !"];
++  }
++  const lines = [`Aujourd'hui : ${summary.today}`, `En tout : ${summary.total}`];
++  if (summary.favorite) {
++    lines.push(`Ton chouchou : ${summary.favorite.exercise.name} (${summary.favorite.count})`);
++  }
++  lines.push("Clique pour un exercice !");
++  return lines;
++}
++
++function frenchOrdinal(n: number): string {
++  return n === 1 ? "1re" : `${n}e`;
++}
++
++/** What Mamie shows about the Completed Sets at `now`. */
++export function getCompletedSetSummary(tally: CompletedSetTally, now: number): CompletedSetSummary {
++  const today = tally.dayKey === getCoachDayKey(now) ? tally.today : 0;
++  let favorite: CompletedSetSummary["favorite"] = null;
++  let favoriteLastAt = -Infinity;
++  for (const exercise of COACH_EXERCISES) {
++    const entry = tally.byExercise[exercise.id];
++    if (!entry || entry.count <= 0) continue;
++    if (
++      favorite === null ||
++      entry.count > favorite.count ||
++      (entry.count === favorite.count && entry.lastCompletedAt > favoriteLastAt)
++    ) {
++      favorite = { exercise, count: entry.count };
++      favoriteLastAt = entry.lastCompletedAt;
++    }
++  }
++  return { total: tally.total, today, todayOrdinal: frenchOrdinal(today), favorite };
++}
++
++function clearExpiredCooldowns(state: CoachState, now: number): CoachState {
++  const pausedUntil =
++    state.pausedUntil !== null && now >= state.pausedUntil ? null : state.pausedUntil;
++  const recoveryUntil =
++    state.recoveryUntil !== null && now >= state.recoveryUntil ? null : state.recoveryUntil;
++  if (pausedUntil === state.pausedUntil && recoveryUntil === state.recoveryUntil) {
++    return state;
++  }
++  return { ...state, pausedUntil, recoveryUntil };
++}
++
++function isCoolingDown(state: CoachState, now: number): boolean {
++  return (
++    (state.pausedUntil !== null && now < state.pausedUntil) ||
++    (state.recoveryUntil !== null && now < state.recoveryUntil)
++  );
++}
++
++function getActiveCooldownEnd(state: CoachState, now: number): number | null {
++  const candidates: number[] = [];
++  if (state.pausedUntil !== null && now < state.pausedUntil) {
++    candidates.push(state.pausedUntil);
++  }
++  if (state.recoveryUntil !== null && now < state.recoveryUntil) {
++    candidates.push(state.recoveryUntil);
++  }
++  if (candidates.length === 0) return null;
++  return Math.max(...candidates);
++}
++
++function toIdleState(state: CoachState): CoachState {
++  return {
++    ...state,
++    phase: "idle",
++    trigger: null,
++    exercise: null,
++    prompt: null,
++    closingReason: null,
++    phaseEndsAt: null,
++    step: null,
++    stepEndsAt: null,
++    relanceExpiresAt: null,
++  };
++}
++
++function armFromIdleIfWorking(
++  state: CoachState,
++  hasWorkingThread: boolean,
++  now: number,
++): CoachState {
++  const normalized = clearExpiredCooldowns(state, now);
++  if (hasWorkingThread && !isCoolingDown(normalized, now)) {
++    return {
++      ...normalized,
++      phase: "arming",
++      phaseEndsAt: now + COACH_ARMING_DELAY_MS,
++    };
++  }
++  return normalized;
++}
++
++function activateWithExercise(
++  state: CoachState,
++  trigger: CoachTrigger,
++  random: () => number,
++  clearCooldowns: boolean,
++  now: number,
++): CoachState {
++  const exercise = nextExerciseInCycle(state.lastExerciseId);
++  const prompt = pickRandomItem(exercise.prompts, random, state.lastPrompt);
++  return {
++    ...state,
++    phase: "active",
++    trigger,
++    exercise,
++    prompt,
++    closingReason: null,
++    phaseEndsAt: null,
++    step: "preparation",
++    stepEndsAt: now + COACH_PREPARATION_MS,
++    relanceExpiresAt: null,
++    pausedUntil: clearCooldowns ? null : state.pausedUntil,
++    recoveryUntil: clearCooldowns ? null : state.recoveryUntil,
++    lastExerciseId: exercise.id,
++    lastCategory: exercise.category,
++    lastPrompt: prompt,
++  };
++}
++
++export function syncWorkingSignal(
++  state: CoachState,
++  signal: CoachWorkingSignal,
++  now: number,
++  random: () => number = Math.random,
++): CoachState {
++  if (state.phase === "idle") {
++    return armFromIdleIfWorking(state, signal.hasWorkingThread, now);
++  }
++
++  if (state.phase === "arming") {
++    if (!signal.hasWorkingThread || isCoolingDown(state, now)) {
++      return toIdleState(state);
++    }
++    return state;
++  }
++
++  if (state.phase === "active") {
++    // A started set always finishes: the Working signal only sets the Relance's timeout.
++    return updateRelanceExpiry(state, signal.hasWorkingThread, now);
++  }
++
++  return state;
++}
++
++/**
++ * An automatically started Relance waits while a thread is Working, then gives up
++ * COACH_RELANCE_EXPIRY_MS after the later of the Relance starting and the last thread ending.
++ */
++function updateRelanceExpiry(state: CoachState, hasWorkingThread: boolean, now: number): CoachState {
++  if (state.step !== "relance" || state.trigger !== "auto") return state;
++  if (hasWorkingThread) {
++    return state.relanceExpiresAt === null ? state : { ...state, relanceExpiresAt: null };
++  }
++  if (state.relanceExpiresAt !== null) return state;
++  return { ...state, relanceExpiresAt: now + COACH_RELANCE_EXPIRY_MS };
++}
++
++/** Mamie's 4 s goodbye, worded for a finished thread or one that needs the user. */
++function toClosingState(
++  state: CoachState,
++  signal: CoachWorkingSignal,
++  now: number,
++  random: () => number,
++): CoachState {
++  const reason: CoachClosingReason = signal.hasAttentionThread ? "needs-attention" : "done";
++  const pool =
++    reason === "needs-attention" ? COACH_CLOSING_ATTENTION_PROMPTS : COACH_CLOSING_DONE_PROMPTS;
++  const prompt = pickRandomItem(pool, random, state.lastPrompt);
++  return {
++    ...state,
++    phase: "closing",
++    step: null,
++    stepEndsAt: null,
++    relanceExpiresAt: null,
++    closingReason: reason,
++    prompt,
++    phaseEndsAt: now + COACH_CLOSING_MS,
++    lastPrompt: prompt,
++  };
++}
++
++export function tickCoachState(
++  state: CoachState,
++  signal: CoachWorkingSignal,
++  now: number,
++  random: () => number = Math.random,
++): CoachState {
++  if (state.phase === "idle") {
++    return armFromIdleIfWorking(state, signal.hasWorkingThread, now);
++  }
++
++  if (state.phase === "arming") {
++    if (!signal.hasWorkingThread || isCoolingDown(state, now)) {
++      return toIdleState(state);
++    }
++    if (state.phaseEndsAt !== null && now >= state.phaseEndsAt) {
++      return activateWithExercise(state, "auto", random, false, now);
++    }
++    return state;
++  }
++
++  if (state.phase === "active") {
++    if (state.relanceExpiresAt !== null && now >= state.relanceExpiresAt) {
++      return toClosingState(state, signal, now, random);
++    }
++    const advanced = advanceCountdown(state, now, random);
++    return updateRelanceExpiry(advanced, signal.hasWorkingThread, now);
++  }
++
++  if (state.phase === "celebrating" || state.phase === "closing") {
++    if (state.phaseEndsAt !== null && now >= state.phaseEndsAt) {
++      return syncWorkingSignal(toIdleState(state), signal, now, random);
++    }
++    return state;
++  }
++
++  return state;
++}
++
++function advanceCountdown(state: CoachState, now: number, random: () => number): CoachState {
++  if (state.stepEndsAt === null || now < state.stepEndsAt) return state;
++  if (state.step === "preparation" && state.exercise) {
++    return { ...state, step: "set", stepEndsAt: now + state.exercise.durationMs };
++  }
++  if (state.step === "set") {
++    const prompt = pickRandomItem(COACH_RELANCE_PROMPTS, random, state.lastPrompt);
++    return { ...state, step: "relance", stepEndsAt: null, prompt, lastPrompt: prompt };
++  }
++  return state;
++}
++
++/** The countdown the bubble shows at `now`: digits, then seconds left and bar, then the Relance. */
++export function getCoachCountdown(state: CoachState, now: number): CoachCountdown | null {
++  if (state.phase !== "active" || state.step === null) return null;
++  if (state.step === "relance" || state.stepEndsAt === null) return { step: "relance" };
++  const remainingMs = Math.max(0, state.stepEndsAt - now);
++  if (state.step === "preparation") {
++    const label: PreparationLabel =
++      remainingMs > 3_000 ? "3" : remainingMs > 2_000 ? "2" : remainingMs > 1_000 ? "1" : "Partez !";
++    return { step: "preparation", label };
++  }
++  const durationMs = state.exercise?.durationMs ?? 0;
++  const progress = durationMs > 0 ? Math.min(1, remainingMs / durationMs) : 0;
++  return { step: "set", remainingSeconds: Math.ceil(remainingMs / 1_000), progress };
++}
++
++const TIMED_TARGET_PATTERN = /^\d+ s$/;
++
++/** Chrono de série line: « 10 reps · 18 s », or just « 18 s » for a timed exercise. */
++export function formatChronoDeSerieLine(exercise: CoachExercise, remainingSeconds: number): string {
++  const seconds = `${remainingSeconds} s`;
++  return TIMED_TARGET_PATTERN.test(exercise.target) ? seconds : `${exercise.target} · ${seconds}`;
++}
++
++/** « Autre »: a new exercise, starting again with its own Préparation. */
++export function nextCoachExercise(
++  state: CoachState,
++  now: number,
++  random: () => number = Math.random,
++): CoachState {
++  const trigger: CoachTrigger = state.trigger ?? "manual";
++  return activateWithExercise(state, trigger, random, false, now);
++}
++
++/**
++ * « Fait ! »: only during the Relance, celebrates and records one Completed Set. Pass the tally currently in storage as
++ * `storedTally` so a set confirmed meanwhile in another T3 Code window is kept.
++ */
++export function completeCoachExercise(
++  state: CoachState,
++  now: number,
++  random: () => number = Math.random,
++  storedTally?: CompletedSetTally | null,
++): CoachState {
++  if (state.phase !== "active" || state.step !== "relance") return state;
++  const baseTally = pickLatestCompletedSetTally(state.tally, storedTally);
++  const prompt = pickRandomItem(COACH_CELEBRATION_PROMPTS, random, state.lastPrompt);
++  const celebrationEnd = now + COACH_CELEBRATING_MS;
++  return {
++    ...state,
++    tally: state.exercise ? recordCompletedSet(baseTally, state.exercise.id, now) : baseTally,
++    phase: "celebrating",
++    step: null,
++    stepEndsAt: null,
++    relanceExpiresAt: null,
++    prompt,
++    closingReason: null,
++    phaseEndsAt: celebrationEnd,
++    recoveryUntil: celebrationEnd + COACH_RECOVERY_COOLDOWN_MS,
++    lastPrompt: prompt,
++  };
++}
++
++export function pauseCoach(state: CoachState, now: number): CoachState {
++  return {
++    ...toIdleState(state),
++    pausedUntil: now + COACH_PAUSE_DURATION_MS,
++  };
++}
++
++export function wakeCoachManually(
++  state: CoachState,
++  now: number,
++  random: () => number = Math.random,
++): CoachState {
++  return activateWithExercise(state, "manual", random, true, now);
++}
++
++export function getNextCoachWakeDelayMs(
++  state: CoachState,
++  hasWorkingThread: boolean,
++  now: number,
++): number | null {
++  if (
++    (state.phase === "arming" || state.phase === "celebrating" || state.phase === "closing") &&
++    state.phaseEndsAt !== null
++  ) {
++    return Math.max(0, state.phaseEndsAt - now);
++  }
++
++  if (state.phase === "active" && state.stepEndsAt !== null) {
++    // Wake at the next whole second before the step ends, so the digits and the bar move.
++    const remainingMs = state.stepEndsAt - now;
++    return remainingMs <= 0 ? 0 : ((remainingMs - 1) % 1_000) + 1;
++  }
++
++  if (state.phase === "active" && state.relanceExpiresAt !== null) {
++    return Math.max(0, state.relanceExpiresAt - now);
++  }
++
++  if (state.phase === "idle" && hasWorkingThread) {
++    const cooldownEnd = getActiveCooldownEnd(state, now);
++    if (cooldownEnd !== null) {
++      return Math.max(0, cooldownEnd - now);
++    }
++  }
++
++  return null;
++}
++
++const VALID_EXERCISE_IDS = new Set<string>(COACH_EXERCISES.map((ex) => ex.id));
++const VALID_CATEGORIES = new Set<string>(COACH_EXERCISES.map((ex) => ex.category));
++
++function toCount(value: unknown): number {
++  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
++}
++
++const DAY_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
++
++/** Reads a stored tally defensively: anything invalid degrades to zero instead of breaking the coach. */
++function parseCompletedSetTally(raw: unknown): CompletedSetTally {
++  if (!raw || typeof raw !== "object") return EMPTY_COMPLETED_SET_TALLY;
++  const value = raw as Record<string, unknown>;
++  const byExercise: Partial<Record<ExerciseId, CompletedSetExerciseCount>> = {};
++  let exerciseSum = 0;
++  if (value.byExercise && typeof value.byExercise === "object") {
++    for (const [id, entry] of Object.entries(value.byExercise as Record<string, unknown>)) {
++      if (!VALID_EXERCISE_IDS.has(id) || !entry || typeof entry !== "object") continue;
++      const { count, lastCompletedAt } = entry as Record<string, unknown>;
++      const safeCount = toCount(count);
++      if (safeCount === 0) continue;
++      const safeLastAt =
++        typeof lastCompletedAt === "number" && Number.isFinite(lastCompletedAt) ? lastCompletedAt : 0;
++      byExercise[id as ExerciseId] = { count: safeCount, lastCompletedAt: safeLastAt };
++      exerciseSum += safeCount;
++    }
++  }
++  const dayKey =
++    typeof value.dayKey === "string" && DAY_KEY_PATTERN.test(value.dayKey) ? value.dayKey : null;
++  return {
++    total: Math.max(toCount(value.total), exerciseSum),
++    dayKey,
++    today: dayKey === null ? 0 : toCount(value.today),
++    byExercise,
++  };
++}
++
++export function loadCoachPersistedState(
++  storage: Pick<Storage, "getItem"> | null | undefined,
++): CoachPersistedState | null {
++  if (!storage) return null;
++  try {
++    const raw = storage.getItem(COACH_STORAGE_KEY);
++    if (!raw) return null;
++    const parsed = JSON.parse(raw) as Record<string, unknown>;
++    if (!parsed || typeof parsed !== "object") return null;
++
++    const pausedUntil =
++      typeof parsed.pausedUntil === "number" && Number.isFinite(parsed.pausedUntil)
++        ? parsed.pausedUntil
++        : null;
++    const recoveryUntil =
++      typeof parsed.recoveryUntil === "number" && Number.isFinite(parsed.recoveryUntil)
++        ? parsed.recoveryUntil
++        : null;
++    const lastExerciseId =
++      typeof parsed.lastExerciseId === "string" && VALID_EXERCISE_IDS.has(parsed.lastExerciseId)
++        ? (parsed.lastExerciseId as ExerciseId)
++        : null;
++    const lastCategory =
++      typeof parsed.lastCategory === "string" && VALID_CATEGORIES.has(parsed.lastCategory)
++        ? (parsed.lastCategory as ExerciseCategory)
++        : null;
++
++    const tally = parseCompletedSetTally(parsed.tally);
++
++    return { pausedUntil, recoveryUntil, lastExerciseId, lastCategory, tally };
++  } catch {
++    return null;
++  }
++}
++
++/** Saves the coach state; never rolls back a larger tally written by another window. */
++export function saveCoachPersistedState(
++  storage: (Pick<Storage, "setItem"> & Partial<Pick<Storage, "getItem">>) | null | undefined,
++  state: CoachState,
++): void {
++  if (!storage) return;
++  try {
++    const storedTally = storage.getItem ? loadCoachPersistedState({ getItem: storage.getItem.bind(storage) })?.tally : null;
++    const payload: CoachPersistedState = {
++      pausedUntil: state.pausedUntil,
++      recoveryUntil: state.recoveryUntil,
++      lastExerciseId: state.lastExerciseId,
++      lastCategory: state.lastCategory,
++      tally: pickLatestCompletedSetTally(state.tally, storedTally),
++    };
++    storage.setItem(COACH_STORAGE_KEY, JSON.stringify(payload));
++  } catch {
++    // Ignore storage quota or private-browsing errors
++  }
++}
+diff --git a/apps/web/src/components/sidebar/sidebarCoachSprites.ts b/apps/web/src/components/sidebar/sidebarCoachSprites.ts
+new file mode 100644
+index 00000000..ca6ef197
+--- /dev/null
++++ b/apps/web/src/components/sidebar/sidebarCoachSprites.ts
+@@ -0,0 +1,1603 @@
++import type { CoachState, ExerciseId, ExercisePosture } from "./sidebarCoachCore";
++
++export type CoachSpriteKey = "idle" | "celebrating" | "closing" | "relance" | ExerciseId;
++/** How the coach sits on the floor line, which decides where the speech bubble goes. */
++export type CoachPosture = ExercisePosture | "idle";
++
++export interface PixelRect {
++  readonly x: number;
++  readonly y: number;
++  readonly w: number;
++  readonly h: number;
++  readonly fill: string;
++}
++
++export interface SpriteFrame {
++  readonly width: number;
++  readonly height: number;
++  readonly rects: readonly PixelRect[];
++}
++
++export interface SpriteAnimation {
++  readonly key: CoachSpriteKey;
++  readonly width: number;
++  readonly height: number;
++  readonly displayWidthPx: number;
++  readonly displayHeightPx: number;
++  readonly frameDurationMs: number;
++  readonly reducedMotionFrameIndex: number;
++  readonly frames: readonly SpriteFrame[];
++}
++
++/**
++ * "Mamie Gym Tonique" palette: a spry grandmother in a lavender velour tracksuit,
++ * with 2-3 tones per material (hair, skin, fabric) and a dark outline so she reads
++ * crisply against both dark (#000000) and light (#fafafa) T3 Code Sidebar surfaces.
++ * Keys ending in a capital letter are the darker / far-side variant of their lowercase key.
++ */
++export const COACH_PALETTE: Readonly<Record<string, string>> = {
++  o: "#18181b", // crisp outline / eyes
++  h: "#d4d8e0", // silver hair
++  H: "#9aa1ad", // silver hair shade
++  i: "#f8fafc", // hair shine / sneaker upper
++  b: "#f472b6", // pink bun scrunchie / sparkle
++  s: "#f5c6a5", // skin
++  d: "#d49c7c", // skin shade
++  D: "#b98366", // far-side skin
++  m: "#a8434f", // mouth
++  g: "#8b5a2b", // tortoiseshell glasses
++  n: "#dbeafe", // glasses lens
++  e: "#fff7ed", // pearl necklace
++  t: "#b79ce0", // lavender velour tracksuit
++  v: "#d5c3f2", // tracksuit highlight
++  u: "#8f71c2", // tracksuit shade
++  U: "#75589f", // far-side tracksuit shade
++  w: "#ffffff", // tracksuit stripes / zipper
++  x: "#d4d4d8", // far-side cuff
++  c: "#cbd5e1", // sneaker shade
++  z: "#a78bfa", // lilac sole / floating Zzz
++  q: "#c4b5fd", // laces / light Zzz
++  Z: "#8b5cf6", // deep Zzz
++  y: "#facc15", // gold wristwatch / sparkle
++  G: "#34d399", // mint sparkle
++  a: "#7dd3fc", // sweat drop highlight
++  A: "#38bdf8", // sweat drop
++};
++
++export function compilePixelGrid(
++  rows: readonly string[],
++  palette: Readonly<Record<string, string>> = COACH_PALETTE,
++): SpriteFrame {
++  const height = rows.length;
++  const width = rows[0]?.length ?? 0;
++  const rects: PixelRect[] = [];
++
++  for (let y = 0; y < height; y += 1) {
++    const row = rows[y]!;
++    if (row.length !== width) {
++      throw new Error(`Inconsistent pixel row width at y=${y}: expected ${width}, got ${row.length}`);
++    }
++    let x = 0;
++    while (x < width) {
++      const ch = row[x]!;
++      const fill = ch === "." ? undefined : palette[ch];
++      if (!fill) {
++        x += 1;
++        continue;
++      }
++      let runEnd = x + 1;
++      while (runEnd < width && row[runEnd] === ch) {
++        runEnd += 1;
++      }
++      rects.push({ x, y, w: runEnd - x, h: 1, fill });
++      x = runEnd;
++    }
++  }
++
++  return { width, height, rects };
++}
++
++export function renderSpriteFrameToSvg(
++  frame: SpriteFrame,
++  options: { widthPx?: number; heightPx?: number; className?: string } = {},
++): string {
++  const widthAttr = options.widthPx != null ? ` width="${options.widthPx}"` : "";
++  const heightAttr = options.heightPx != null ? ` height="${options.heightPx}"` : "";
++  const classAttr = options.className ? ` class="${options.className}"` : "";
++  const rects = frame.rects
++    .map((r) => `<rect x="${r.x}" y="${r.y}" width="${r.w}" height="${r.h}" fill="${r.fill}"/>`)
++    .join("");
++  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${frame.width} ${frame.height}"${widthAttr}${heightAttr}${classAttr} shape-rendering="crispEdges" aria-hidden="true">${rects}</svg>`;
++}
++
++const SPRITE_PIXEL_SCALE = 2.5;
++
++function makeAnim(
++  key: CoachSpriteKey,
++  grids: readonly (readonly string[])[],
++  options: {
++    frameDurationMs: number;
++    reducedMotionFrameIndex?: number;
++  },
++): SpriteAnimation {
++  const frames = grids.map((grid) => compilePixelGrid(grid));
++  const first = frames[0]!;
++  return {
++    key,
++    width: first.width,
++    height: first.height,
++    displayWidthPx: Math.round(first.width * SPRITE_PIXEL_SCALE),
++    displayHeightPx: Math.round(first.height * SPRITE_PIXEL_SCALE),
++    frameDurationMs: options.frameDurationMs,
++    reducedMotionFrameIndex: options.reducedMotionFrameIndex ?? 0,
++    frames,
++  };
++}
++
++// ---------------------------------------------------------------------------
++// Idle / Napping — seated on the Settled floor line, floating Zzz (32 x 29 -> 80 x 72 px)
++// ---------------------------------------------------------------------------
++const IDLE_FRAMES: readonly (readonly string[])[] = [
++  [
++    "...ooo..........................",
++    "..ohhHo...................ZZZZ..",
++    ".ohhHhhoooo.................Z...",
++    ".ohHhhHhhhhooo.............Z....",
++    ".oHhhHbhihhhiho......zzzz.ZZZZ..",
++    "..ohHhddhhhihho........z........",
++    "..oHHHddsssssho.......z.........",
++    "..oHHdddssHHHso......zzzz.......",
++    "..oHHdddssggggo.................",
++    "...oHdddgggssgo...qqq...........",
++    "...oHdddddgoogso...q............",
++    "....odddssggggdo..qqq...........",
++    ".....oddssssmoo.................",
++    ".....oddssssso..................",
++    ".....otoooooto..................",
++    ".....ototttoto..................",
++    ".....otottuoto..................",
++    ".....otottuooto.................",
++    ".....otottutoto.................",
++    ".....otooooooo..................",
++    ".....otoottttooo........ooo.....",
++    ".....outottttttoo......oiizo....",
++    ".....outottttwwwooooo..oiizo....",
++    "......otootuusssooooooooqizo....",
++    "......ottoootssdotttttttiizo....",
++    "......ottttooooootttttttqizo....",
++    "......ouuuuuuuuuotttttttcczo....",
++    ".......ooooooooootuuuuuuutto....",
++    "................oooooooooooo....",
++  ],
++  [
++    "..........................ZZZZ..",
++    "....ooo.....................Z...",
++    "...oHhho.............zzzz..Z....",
++    "..oHhhHhoooo...........z..ZZZZ..",
++    "..ohhHhhhhhhooo.......z.........",
++    "..ohHhhbhhhihhho.....zzzz.......",
++    "...ohhHddhihhhio................",
++    "...oHHHddsssssho................",
++    "...oHHdddssHHHso..qqq...........",
++    "...oHHdddssggggo...q............",
++    "....oHdddgggssgo..qqq...........",
++    "....oHdddddgoogso...............",
++    ".....odddssggggdo...............",
++    ".....otddssssmoo................",
++    ".....otooooosso.................",
++    ".....ototttoto..................",
++    ".....otottuoto..................",
++    ".....otottuooto.................",
++    ".....otottutoto.................",
++    ".....otooooooo..................",
++    ".....otoottttooo........ooo.....",
++    ".....outottttttoo......oiizo....",
++    ".....outottttwwwooooo..oiizo....",
++    "......otootuusssooooooooqizo....",
++    "......ottoootssdotttttttiizo....",
++    "......ottttooooootttttttqizo....",
++    "......ouuuuuuuuuotttttttcczo....",
++    ".......ooooooooootuuuuuuutto....",
++    "................oooooooooooo....",
++  ],
++];
++
++// ---------------------------------------------------------------------------
++// Celebrating — arms up, then a little victory hop + sparkles (32 x 40 -> 80 x 100 px)
++// ---------------------------------------------------------------------------
++const CELEBRATING_FRAMES: readonly (readonly string[])[] = [
++  [
++    "................................",
++    "...........................G....",
++    "....y.........ooooo........G....",
++    "....y........ohihhHo.....GGwGG..",
++    "..yywyy.....ohHhhHhho......G....",
++    "....y.......oHhhHhhHo......G....",
++    "....y.......ohbbbbbHo...........",
++    "....ooooo..ohihhhihhho..ooooo...",
++    "....owwwo.ohihhhihhhiHo.owwwo...",
++    "....osssooohhssssssdHHooossso...",
++    "....ossdtoohsHHsssHHdHootssdo...",
++    "....otttuoohggggsggggHoottuto...",
++    "....oottutohgwogggowgHotttuoo...",
++    ".....ottttoognogsgongootttuo....",
++    ".....ottttooggggdggggootttto....",
++    "...b.ootttooodsmmmsdoootttoo....",
++    "..bbb.oooootossssssdotooooo..y..",
++    "...b..ootttuooodddooottuuoo.yyy.",
++    ".......oottutowdddwotttuto...y..",
++    "........otttuottwttottutoo......",
++    "........ootttotewetotttoo.......",
++    ".........ooooottwttooooo........",
++    "...........ovvttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owoooooooowoo.........",
++    "..........owttttoottwto.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........oiiqicoiiqico.........",
++    "..........ozzzzzozzzzzo.........",
++    "...........ottttootttto.........",
++  ],
++  [
++    "..............ooooo.............",
++    "......G......oHihHho............",
++    ".....GGG....oHhhHhhHo...........",
++    "......G.....ohhHhhHho...........",
++    "....ooooo...ohbbbbbHo...ooyoo...",
++    "....owwwo..ohhhihhhiho..owywo...",
++    "....osssooohhhihhhihhHooyywyy...",
++    "....ossdtoohhssssssdHHootsydo...",
++    "..y.otttuoohsHHsssHHdHoottyuo...",
++    "..y.oottuoohggggsggggHoottuto...",
++    "yywyyottutohgwogggowgHotttuoo...",
++    "..y..ottttoognogsgongootttuo....",
++    "..y..ootttooggggdggggootttto.b..",
++    "......otttooodsmmmsdoootttoobbb.",
++    "......oooootossssssdotooooo..b..",
++    "......ootttuooodddooottuuoo.....",
++    ".......oottutowdddwotttuto......",
++    "........otttuottwttottutoo......",
++    "........ootttotewetotttoo.......",
++    ".........ooooottwttooooo........",
++    "...........ovvttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    ".........ootttttttttuuoo........",
++    ".........ottttttttttuuuo........",
++    ".........owooootooooowooo.......",
++    ".........owtttooooottwwto.......",
++    "........owtttuoo.ootttwuo.......",
++    "........owwttuoo..otttwuo.......",
++    ".........owtttuo..ottwuuo.......",
++    ".........oiiqico.oiiqicoo.......",
++    ".........ozzzzzo.ozzzzzo........",
++    ".........ootttto..otttto........",
++    "..........oooooo..oooooo........",
++    "................................",
++    "................................",
++    "................................",
++  ],
++];
++
++// ---------------------------------------------------------------------------
++// Closing / Wrap-up wave (32 x 40 -> 80 x 100 px)
++// ---------------------------------------------------------------------------
++const CLOSING_FRAMES: readonly (readonly string[])[] = [
++  [
++    "................................",
++    "................................",
++    "..............ooooo.............",
++    ".............ohihhHo............",
++    "............ohHhhHhho...........",
++    "............oHhhHhhHo...........",
++    "............ohbbbbbHo...........",
++    "...........ohihhhihhho..........",
++    "..........ohihhhihhhiHo.........",
++    "..........ohhssssssdHHo.........",
++    "..........ohsHHsssHHdHo.ooooo...",
++    "..........ohggggsggggHo.owwwo...",
++    "..........ohgwogggowgHo.ossso...",
++    "..........osgnogsgongdo.ossdo...",
++    "...........oggggdggggo.oottuo...",
++    "............odsmmmsdo..otttuo...",
++    "............ossssssdo.oottuto...",
++    ".........oooooodddooooootttoo...",
++    ".........otttowdddwotttottto....",
++    "........oottuottwttotttottto....",
++    "........otttuotewetotuuooooo....",
++    ".......oottutottwttooooooo......",
++    ".......ooooooottwttuuo..........",
++    ".......otttootttwttuuo..........",
++    ".......otttootttwttuuo..........",
++    ".......otttootttwttuuo..........",
++    ".......ottuottttttttuuo.........",
++    ".......owwwottttttttuuo.........",
++    ".......osssottttttttuuo.........",
++    ".......ossdottttttttuuo.........",
++    ".......oooootttuoottwuo.........",
++    "..........owoooooooowoo.........",
++    "..........owttttoottwto.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........oiiqicoiiqico.........",
++    "..........ozzzzzozzzzzo.........",
++    "...........ottttootttto.........",
++  ],
++  [
++    "................................",
++    "................................",
++    "..............ooooo.............",
++    ".............ohihhHo............",
++    "............ohHhhHhho...........",
++    "............oHhhHhhHo...........",
++    "............ohbbbbbHo...........",
++    "...........ohihhhihhho..........",
++    "..........ohihhhihhhiHo.........",
++    "..........ohhssssssdHHo.........",
++    "..........ohsHHsssHHdHo.........",
++    "..........ohggggsggggHo...ooooo.",
++    "..........ohgwogggowgHo..oowwwo.",
++    "..........osgnogsgongdo..otssso.",
++    "...........oggggdggggo..ootssdo.",
++    "............odsmmmsdo...otttuto.",
++    "............ossssssdo.ooottuuoo.",
++    ".........oooooodddooooootttuto..",
++    ".........otttowdddwotttottttoo..",
++    "........oottuottwttotttotttoo...",
++    "........otttuotewetotuuooooo....",
++    ".......oottutottwttooooooo......",
++    ".......ooooooottwttuuo..........",
++    ".......otttootttwttuuo..........",
++    ".......otttootttwttuuo..........",
++    ".......otttootttwttuuo..........",
++    ".......ottuottttttttuuo.........",
++    ".......owwwottttttttuuo.........",
++    ".......osssottttttttuuo.........",
++    ".......ossdottttttttuuo.........",
++    ".......oooootttuoottwuo.........",
++    "..........owoooooooowoo.........",
++    "..........owttttoottwto.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........oiiqicoiiqico.........",
++    "..........ozzzzzozzzzzo.........",
++    "...........ottttootttto.........",
++  ],
++];
++
++// ---------------------------------------------------------------------------
++// 1. Squats (standing) (32 x 40 -> 80 x 100 px)
++// ---------------------------------------------------------------------------
++const SQUATS_FRAMES: readonly (readonly string[])[] = [
++  [
++    "................................",
++    "................................",
++    "..............ooooo.............",
++    ".............ohihhHo............",
++    "............ohHhhHhho...........",
++    "............oHhhHhhHo...........",
++    "............ohbbbbbHo...........",
++    "...........ohihhhihhho..........",
++    "..........ohihhhihhhiHo.........",
++    "..........ohhssssssdHHo.........",
++    "..........ohsHHsssHHdHo.........",
++    "..........ohggggsggggHo.........",
++    "..........ohgwogggowgHo.........",
++    "..........osgnogsgongdo.........",
++    "...........oggggdggggo..........",
++    "............odsmmmsdo...........",
++    "............ossssssdo...........",
++    ".........oooooodddoooooo........",
++    ".........otttowdddwottto........",
++    "........oottuottwttottuoo.......",
++    "........otttuotewetottuto.......",
++    ".......oottutottwttotttuoo......",
++    ".......ooooooottwttooooooo......",
++    ".......otttootttwttuoottto......",
++    ".......otttootttwttuoottto......",
++    ".......otttootttwttuoottto......",
++    ".......ottuottttttttuottuo......",
++    ".......owwwottttttttuowwwo......",
++    ".......osssottttttttuossso......",
++    ".......ossdottttttttuossdo......",
++    ".......oooootttuoottwooooo......",
++    "..........owoooooooowoo.........",
++    "..........owttttoottwto.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........oiiqicoiiqico.........",
++    "..........ozzzzzozzzzzo.........",
++    "...........ottttootttto.........",
++  ],
++  [
++    "................................",
++    "................................",
++    "................................",
++    "................................",
++    "................................",
++    "................................",
++    "................................",
++    "................................",
++    "..............ooooo.............",
++    ".............ohihhHo............",
++    "............ohHhhHhho...........",
++    "............oHhhHhhHo...........",
++    "............ohbbbbbHo...........",
++    "...........ohhhihhhiho..........",
++    "..........ohhhihhhihhHo.........",
++    "..........ohhssssssdHHo.........",
++    "..........ohssHsssHsdHoa........",
++    "..........ohggggsggggHoA........",
++    "..........ohgoogggoogHoA........",
++    "..........osgnngsgnngdo.........",
++    "...........oggggdggggo..........",
++    "............odsmwmsdo...........",
++    "............ossmmmsdo...........",
++    ".........oooooodddoooooo........",
++    ".........otttowdddwottto........",
++    ".........ottuottwttottuo........",
++    ".........otooooooooooouo........",
++    ".........oootwwwowwwtooo........",
++    ".........otttsssosssttto........",
++    ".........otttssdossdttto........",
++    ".........otttutooootttto........",
++    "......oooooooooottooooooooo.....",
++    "......ooootttttttttttuuooooo....",
++    "......ottwtttttttttttuuwttto....",
++    ".....owwwttttttttttttuuwwwuo....",
++    "......owttuuootoooototttwwuo....",
++    "......otwttutooo..ooottwwuto....",
++    "......otiiqico.....oiiqictoo....",
++    "......oozzzzzo.....ozzzzzoo.....",
++    ".......ootttto......otttto......",
++  ],
++];
++
++// ---------------------------------------------------------------------------
++// 2. Lunges (standing, side view) (32 x 40 -> 80 x 100 px)
++// ---------------------------------------------------------------------------
++const LUNGES_FRAMES: readonly (readonly string[])[] = [
++  [
++    "................................",
++    "................................",
++    "................................",
++    "...........ooo..................",
++    "..........oHhho.................",
++    ".........oHhhHhoooo.............",
++    ".........ohhHhhhhhhooo..........",
++    ".........ohHhhbhhihhhio.........",
++    "..........ohhHddihhhiho.........",
++    "..........oHHHddsssssho.........",
++    "..........oHHdddssHHHso.........",
++    "..........oHHdddssggggo.........",
++    "...........oHdddgggongo.........",
++    "...........oHdddddgongso........",
++    "............odddssggggdo........",
++    ".............oddssssmmo.........",
++    "............otddssssso..........",
++    "............otoooooto...........",
++    "............ototttoo............",
++    "............otottuto............",
++    "............otottuuoo...........",
++    "............ototttuto...........",
++    "...........ootootooooo..........",
++    "...........outtooottto..........",
++    "...........outttotttto..........",
++    "...........outtootttto..........",
++    "...........outtowwwuto..........",
++    "...........oottossstoo..........",
++    "............ottossdoo...........",
++    "............ottooooo............",
++    "............ottttttto...........",
++    "............ouuuuuuuo...........",
++    "............otootttto...........",
++    "............otootttuo...........",
++    "............otootttuo...........",
++    "............otootttuo...........",
++    "............ottotttuo...........",
++    "...........occqiiqico...........",
++    "...........ozzzzzzzzo...........",
++    "............ottotttto...........",
++  ],
++  [
++    "................................",
++    "................................",
++    "................................",
++    "................................",
++    "................................",
++    "................................",
++    "................................",
++    "................................",
++    "..........ooo...................",
++    ".........ohhHo..................",
++    "........ohhHhhaooo..............",
++    "........ohHhhHAhhhooo...........",
++    "........oHhhHbAhihhhio..........",
++    ".........ohHhddihhhiho..........",
++    ".........oHHHddsssssho..........",
++    ".........oHHdddssHHHso..........",
++    ".........oHHdddssggggo..........",
++    "..........oHdddgggongo..........",
++    "..........oHdddddgongso.........",
++    "...........odddssggggdo.........",
++    "............oddssssmmo..........",
++    "...........otddssssmmo..........",
++    "...........otoooootoo...........",
++    "...........ototttoo.............",
++    "...........otottutoo............",
++    "...........otottuuto............",
++    "..........ootottooooo...........",
++    "..........outoooottto...........",
++    "..........outtootttto...........",
++    "..........outtootttto...........",
++    "..........outtowwwutoooooo......",
++    "..........oottossstootttto......",
++    ".........ooottossdoootttuo......",
++    "........oottttooooototttuo......",
++    "...oooooooootttttttuotttuo......",
++    "...ottttttttuuuuuuuoottttoo.....",
++    "...otttttttttotoooo.ottttuo.....",
++    "..occqcttttttooo....oiiqico.....",
++    "..ozccctuuuttoo.....ozzzzzo.....",
++    "...otuuuoooooo......ootttto.....",
++  ],
++];
++
++// ---------------------------------------------------------------------------
++// 3. Calf raises (standing, on tiptoe) (32 x 40 -> 80 x 100 px)
++// ---------------------------------------------------------------------------
++const CALF_RAISES_FRAMES: readonly (readonly string[])[] = [
++  [
++    "................................",
++    "................................",
++    "..............ooooo.............",
++    ".............ohihhHo............",
++    "............ohHhhHhho...........",
++    "............oHhhHhhHo...........",
++    "............ohbbbbbHo...........",
++    "...........ohihhhihhho..........",
++    "..........ohihhhihhhiHo.........",
++    "..........ohhssssssdHHo.........",
++    "..........ohsHHsssHHdHo.........",
++    "..........ohggggsggggHo.........",
++    "..........ohgwogggowgHo.........",
++    "..........osgnogsgongdo.........",
++    "...........oggggdggggo..........",
++    "............odsmmmsdo...........",
++    "............ossssssdo...........",
++    ".........oooooodddoooooo........",
++    ".........otttowdddwottto........",
++    "........oottuottwttottuoo.......",
++    "........otttuotewetottuto.......",
++    ".......oottutottwttotttuoo......",
++    ".......ooooooottwttooooooo......",
++    ".......otttootttwttuoottto......",
++    ".......otttootttwttuoottto......",
++    ".......otttootttwttuoottto......",
++    ".......ottuottttttttuottuo......",
++    ".......owwwottttttttuowwwo......",
++    ".......osssottttttttuossso......",
++    ".......ossdottttttttuossdo......",
++    ".......oooootttuoottwooooo......",
++    "..........owoooooooowoo.........",
++    "..........owttttoottwto.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........oiiqicoiiqico.........",
++    "..........ozzzzzozzzzzo.........",
++    "...........ottttootttto.........",
++  ],
++  [
++    "..............ooooo.............",
++    ".............oHihHho............",
++    "............oHhhHhhHo...........",
++    "............ohhHhhHho...........",
++    "............ohbbbbbHo...........",
++    "...........ohhhihhhiho..........",
++    "..........ohhhihhhihhHo.........",
++    "..........ohhssssssdHHo.........",
++    "..........ohsHHsssHHdHo.........",
++    "..........ohggggsggggHo.........",
++    "..........ohgwogggowgHo.........",
++    "..........osgnogsgongdo.........",
++    "...........oggggdggggo..........",
++    "............odsmmmsdo...........",
++    "............ossssssdo...........",
++    ".........oooooodddoooooo........",
++    ".........otttowdddwottto........",
++    "........oottuottwttottuoo.......",
++    "........otttuotewetottuto.......",
++    ".......oottutottwttotttuoo......",
++    ".......ooooooottwttooooooo......",
++    ".......otttootttwttuoottto......",
++    ".......otttootttwttuoottto......",
++    ".......otttootttwttuoottto......",
++    ".......ottuottttttttuottuo......",
++    ".......owwwottttttttuowwwo......",
++    ".......osssottttttttuossso......",
++    ".......ossdottttttttuossdo......",
++    ".......oooootttuoottwooooo......",
++    "..........owoooooooowoo.........",
++    "..........owttttoottwto.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........oiiiiuoiiiiuo.........",
++    "...........oiicuooiicuo.........",
++    "...........ozzztoozzzto.........",
++    "...........ottttootttto.........",
++  ],
++];
++
++// ---------------------------------------------------------------------------
++// 4. Pushups (floor horizontal, flush on the baseline) (48 x 21 -> 120 x 52 px)
++// ---------------------------------------------------------------------------
++const PUSHUPS_FRAMES: readonly (readonly string[])[] = [
++  [
++    ".................................ohhHhhhhhhooo..",
++    ".................................ohHhhbhhhhihho.",
++    "..................................ohhHddhhihhho.",
++    "..................................oHHHddsssssho.",
++    "..................................oHHdddssHHHso.",
++    "..................................oHHdddssggggo.",
++    "...............................oooooHdddgggongo.",
++    "..........................ooooottttttdddddgongso",
++    ".....................ooooottttttttooooodssggggdo",
++    "..................oootttttttttttttotttodssssmmo.",
++    ".................ottttttttttttttttottuodssssso..",
++    "...............ooottttttttttttttttottuotdddoo...",
++    "...........ooooottttttttttttttttttooooouooo.....",
++    "........ooooooooottttttttttttttttuotttouo.......",
++    "......oootttttttotttttttttttuuuuuuotttoo........",
++    "...ooootttttttttottttttttttuuuuuuoottto.........",
++    "...ottttttttttttouuuuuuuuuuuooooo.ottuo.........",
++    "...ottttttttuuttoooooooooooo......owwwo.........",
++    "..oiiqitttuuuoooo.................ossso.........",
++    "..ozcccuuuoooo....................ossdo.........",
++    "...otuutooo.......................ooooo.........",
++  ],
++  [
++    "................................................",
++    "................................................",
++    "...................................ooo..........",
++    "..................................ohHho.........",
++    ".................................ohHhhHaooo.....",
++    ".................................oHhhHhAhhhooo..",
++    ".................................ohhHhbAhhihhho.",
++    "..................................oHhhddhihhhio.",
++    "..................................oHHHddsssssho.",
++    "..................................oHHdddssHHHso.",
++    "..........................oooooooooHHdddssggggo.",
++    "..................ooooooootttttttttttdddgggongo.",
++    ".................ottttttttttttttooooooddddgongso",
++    "...........oooooootttttttttttoooooottoddssggggdo",
++    ".......oooooooooottttttttttttottttootoddssssmmo.",
++    "...ooooottttttttottttttttttttotttttoooddssssmmo.",
++    "...ottttttttttttottttttttttttotttttttooodddooo..",
++    "...ottttttttttttottttttttttuuootuutwwwo.ooo.....",
++    "..oiiqitttttuuttoouuuuuuuuuuuuoootussso.........",
++    "..ozccctuuuuooooo.oooooooooooo..ooossdo.........",
++    "...otuuuooooo.....................ooooo.........",
++  ],
++];
++
++// ---------------------------------------------------------------------------
++// 5. Shadow boxing (standing, side view) (32 x 40 -> 80 x 100 px)
++// ---------------------------------------------------------------------------
++const SHADOW_BOXING_FRAMES: readonly (readonly string[])[] = [
++  [
++    "................................",
++    "................................",
++    "................................",
++    "...........ooo..................",
++    "..........oHhho.................",
++    ".........oHhhHhoooo.............",
++    ".........ohhHhhhhhhooo..........",
++    ".........ohHhhbhhihhhio.........",
++    "..........ohhHddihhhiho.........",
++    "..........oHHHddsssssho.........",
++    "..........oHHdddssHHHso.........",
++    "..........oHHdddssggggo.........",
++    "...........oHdddgggongo.........",
++    "...........oHdddddgongso........",
++    "............odddssggggdo........",
++    ".............oddssssmmo.........",
++    "............otddssssso..........",
++    "............otoooooooooo........",
++    "............ototttoowwwo........",
++    "............otottuoossso........",
++    "............otottuotssdo........",
++    "............otottoottuto........",
++    "............otoototttuoo........",
++    "............ottoootttuo.........",
++    "............otttootttto.........",
++    "............otttootttoo.........",
++    "............ottttooooo..........",
++    "............ottttttto...........",
++    "............ottttttto...........",
++    "...........ootttttttoo..........",
++    "...........ottttttttto..........",
++    "..........ooouuuuuuuooo.........",
++    "..........otttoototttto.........",
++    ".........oottttototttuoo........",
++    ".........otttttoootttuuo........",
++    ".........ottttutoottttuoo.......",
++    ".........ottttuooottttuuo.......",
++    "........occqccto.ooiiqico.......",
++    "........ozzzzzoo..ozzzzzo.......",
++    ".........otttto...ootttto.......",
++  ],
++  [
++    "................................",
++    "................................",
++    "................................",
++    "...........ooo..................",
++    "..........oHhho.................",
++    ".........oHhhHhaooo.............",
++    ".........ohhHhhAhhhooo..........",
++    ".........ohHhhbAhihhhio.........",
++    "..........ohhHddihhhiho.........",
++    "..........oHHHddsssssho.........",
++    "..........oHHdddssHHHso.........",
++    "..........oHHdddssggggo.........",
++    "...........oHdddgggongo.........",
++    "...........oHdddddgongso........",
++    "............odddssggggdo........",
++    ".............oddssssmmo.........",
++    "............otddssssmmo.........",
++    "............otoooooooo..ooooooo.",
++    "............otottttttoooottwwwo.",
++    "............otottttttotttttssso.",
++    "............ototuuuutottttussdo.",
++    "............otoooootuotttuutooo.",
++    "............otttttooooooooooo...",
++    "............ottttttto...........",
++    "............ottttttto...........",
++    "............ottttttto...........",
++    "............ottttttto...........",
++    "............ottttttto...........",
++    "............ottttttto...........",
++    "...........ootttttttoo..........",
++    "...........ottttttttto..........",
++    "..........ooouuuuuuuooo.........",
++    "..........otttoototttto.........",
++    ".........oottttototttuoo........",
++    ".........otttttoootttuuo........",
++    ".........ottttutoottttuoo.......",
++    ".........ottttuooottttuuo.......",
++    "........occqccto.ooiiqico.......",
++    "........ozzzzzoo..ozzzzzo.......",
++    ".........otttto...ootttto.......",
++  ],
++  [
++    "................................",
++    "................................",
++    "................................",
++    "...........ooo..................",
++    "..........oHhho.................",
++    ".........oHhhHhoooo.............",
++    ".........ohhHhhhhhhooo..........",
++    ".........ohHhhbhhihhhio.........",
++    "..........ohhHddihhhiho.........",
++    "..........oHHHddsssssho.........",
++    "..........oHHdddssHHHso.........",
++    "..........oHHdddssggggo.........",
++    "...........oHdddgggongo.........",
++    "...........oHdddddgongso........",
++    "............odddssggggdo........",
++    ".............oddssssmmo.........",
++    "............otddssssso..........",
++    "............otoooooooooo........",
++    "............ototttoowwwo........",
++    "............otottuoossso........",
++    "............otottuotssdo........",
++    "............otottoottuto........",
++    "............otoototttuoo........",
++    "............ottoootttuo.........",
++    "............otttootttto.........",
++    "............otttootttoo.........",
++    "............ottttooooo..........",
++    "............ottttttto...........",
++    "............ottttttto...........",
++    "...........ootttttttoo..........",
++    "...........ottttttttto..........",
++    "..........ooouuuuuuuooo.........",
++    "..........otttoototttto.........",
++    ".........oottttototttuoo........",
++    ".........otttttoootttuuo........",
++    ".........ottttutoottttuoo.......",
++    ".........ottttuooottttuuo.......",
++    "........occqccto.ooiiqico.......",
++    "........ozzzzzoo..ozzzzzo.......",
++    ".........otttto...ootttto.......",
++  ],
++  [
++    "................................",
++    "................................",
++    "................................",
++    "...........ooo..................",
++    "..........oHhho.................",
++    ".........oHhhHhaooo.............",
++    ".........ohhHhhAhhhooo..........",
++    ".........ohHhhbAhihhhio.........",
++    "..........ohhHddihhhiho.........",
++    "..........oHHHddsssssho.........",
++    "..........oHHdddssHHHso.........",
++    "..........oHHdddssggggo.........",
++    "...........oHdddgggongo.........",
++    "...........oHdddddgongso........",
++    "............odddssggggdo........",
++    ".............oddssssmmo.oooooo..",
++    "............otddssssmmooouxxxo..",
++    "............otoooootoouuuudddo..",
++    "............ototttoooooouuddDo..",
++    "............otottutowwwoUUUuoo..",
++    "............otottuoosssouoooo...",
++    "............ototttotssdooo......",
++    "............otootoottuto........",
++    "............ottoootttuoo........",
++    "............otttootttto.........",
++    "............otttootttoo.........",
++    "............ottttooooo..........",
++    "............ottttttto...........",
++    "............ottttttto...........",
++    "...........ootttttttoo..........",
++    "...........ottttttttto..........",
++    "..........ooouuuuuuuooo.........",
++    "..........otttoototttto.........",
++    ".........oottttototttuoo........",
++    ".........otttttoootttuuo........",
++    ".........ottttutoottttuoo.......",
++    ".........ottttuooottttuuo.......",
++    "........occqccto.ooiiqico.......",
++    "........ozzzzzoo..ozzzzzo.......",
++    ".........otttto...ootttto.......",
++  ],
++];
++
++// ---------------------------------------------------------------------------
++// 6. Arm circles (standing) (32 x 40 -> 80 x 100 px)
++// ---------------------------------------------------------------------------
++const ARM_CIRCLES_FRAMES: readonly (readonly string[])[] = [
++  [
++    "................................",
++    "................................",
++    "..............ooooo.............",
++    ".............ohihhHo............",
++    "............ohHhhHhho...........",
++    "............oHhhHhhHo...........",
++    "............ohbbbbbHo...........",
++    "...........ohihhhihhho..........",
++    "..........ohihhhihhhiHo.........",
++    "..........ohhssssssdHHo.........",
++    "..ooooo...ohsHHsssHHdHo...ooooo.",
++    "..owwwoo..ohggggsggggHo...owwwo.",
++    "..osssto..ohgwogggowgHo..oossso.",
++    "..ossduoo.osgnogsgongdo..otssdo.",
++    "..otttutoo.oggggdggggo..oottuto.",
++    "..oottttooo.odsmmmsdo.oootttuoo.",
++    "...ottttotooossssssdooototttto..",
++    "...ootttotttooodddoootttotttoo..",
++    "....ooooottttowdddwottttooooo...",
++    ".....oootuuttottwttottuuutoo....",
++    ".......oootutotewetotuutooo.....",
++    ".........ooooottwttoooooo.......",
++    "...........ovvttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owoooooooowoo.........",
++    "..........owttttoottwto.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........oiiqicoiiqico.........",
++    "..........ozzzzzozzzzzo.........",
++    "...........ottttootttto.........",
++  ],
++  [
++    "................................",
++    "................................",
++    "..............ooooo.............",
++    ".............ohihhHo............",
++    "............ohHhhHhho...........",
++    "............oHhhHhhHo...........",
++    "............ohbbbbbHo...........",
++    "...........ohihhhihhho..........",
++    "..........ohihhhihhhiHo.........",
++    "..........ohhssssssdHHo.........",
++    "..........ohsHHsssHHdHo.........",
++    "..........ohggggsggggHo.........",
++    "..........ohgwogggowgHo.........",
++    "..........osgnogsgongdo.........",
++    "...........oggggdggggo..........",
++    "............odsmmmsdo...........",
++    ".oooooo.....ossssssdo.....oooooo",
++    ".owwwtooooooooodddoooooooootwwwo",
++    ".ossstttottttowdddwottttotttssso",
++    ".ossdtttottttottwttottttotttssdo",
++    ".ooottttouuutotewetotuuuotttutoo",
++    "...ooooooooooottwttoooooooooooo.",
++    "...........ovvttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owoooooooowoo.........",
++    "..........owttttoottwto.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........oiiqicoiiqico.........",
++    "..........ozzzzzozzzzzo.........",
++    "...........ottttootttto.........",
++  ],
++  [
++    "................................",
++    "................................",
++    "..............ooooo.............",
++    ".............ohihhHo............",
++    "............ohHhhHhho...........",
++    "............oHhhHhhHo...........",
++    "............ohbbbbbHo...........",
++    "...........ohihhhihhho..........",
++    "..........ohihhhihhhiHo.........",
++    "..........ohhssssssdHHo.........",
++    "..........ohsHHsssHHdHo.........",
++    "..........ohggggsggggHo.........",
++    "..........ohgwogggowgHo.........",
++    "..........osgnogsgongdo.........",
++    "...........oggggdggggo..........",
++    "............odsmmmsdo...........",
++    "............ossssssdo...........",
++    "........ooooooodddooooooo.......",
++    "......ooottttowdddwottttoooo....",
++    "....ooooottttottwttottttooooo...",
++    "...ootttotuutotewetotuutotttoo..",
++    "..oottttouutoottwttoootuottttoo.",
++    "..owwwttooooovttwttuuoooottwwwo.",
++    "..osssutoo.ottttwttuuo.oootssso.",
++    "..ossdtoo..ottttwttuuo...oossdo.",
++    "..oooooo...ottttwttuuo....ooooo.",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owoooooooowoo.........",
++    "..........owttttoottwto.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........oiiqicoiiqico.........",
++    "..........ozzzzzozzzzzo.........",
++    "...........ottttootttto.........",
++  ],
++  [
++    "................................",
++    "................................",
++    "..............ooooo.............",
++    ".............ohihhHo............",
++    "............ohHhhHhho...........",
++    "............oHhhHhhHo...........",
++    "............ohbbbbbHo...........",
++    "...........ohihhhihhho..........",
++    "..........ohihhhihhhiHo.........",
++    "..........ohhssssssdHHo.........",
++    "..........ohsHHsssHHdHo.........",
++    "..........ohggggsggggHo.........",
++    "..........ohgwogggowgHo.........",
++    "..........osgnogsgongdo.........",
++    "...........oggggdggggo..........",
++    "............odsmmmsdo...........",
++    ".oooooo.....ossssssdo.....oooooo",
++    ".owwwtooooooooodddoooooooootwwwo",
++    ".ossstttottttowdddwottttotttssso",
++    ".ossdtttottttottwttottttotttssdo",
++    ".ooottttouuutotewetotuuuotttutoo",
++    "...ooooooooooottwttoooooooooooo.",
++    "...........ovvttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owoooooooowoo.........",
++    "..........owttttoottwto.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........oiiqicoiiqico.........",
++    "..........ozzzzzozzzzzo.........",
++    "...........ottttootttto.........",
++  ],
++];
++
++// ---------------------------------------------------------------------------
++// 7. Forearm plank (floor horizontal, flush on the baseline) (48 x 21 -> 120 x 52 px)
++// ---------------------------------------------------------------------------
++const PLANK_FRAMES: readonly (readonly string[])[] = [
++  [
++    "................................................",
++    "..................................ooo...........",
++    ".................................oHhho..........",
++    "................................oHhhHhoooo......",
++    "................................ohhHhhhhhhooo...",
++    "................................ohHhhbhihhhiho..",
++    ".................................ohhHddhhhihho..",
++    ".................................oHHHddsssssho..",
++    ".................................oHHdddssHHHso..",
++    "..........................ooooooooHHdddssggggo..",
++    "..................oooooooottttttttttdddgggongo..",
++    ".................otttttttttttttttooooodddgongso.",
++    "...............oootttttttttttttttotttodssggggdo.",
++    "...........oooootttttttttttttttttottuodssssmmo..",
++    ".......oooooooooottttttttttttttttottuodssssso...",
++    "...ooooottttttttotttttttttttttttuottuoudddoo....",
++    "...ottttttttttttottttttttttuuuuuuooooooooooo....",
++    "...ottttttttttttouuuuuuuuuuuuuuuoottttttwwwo....",
++    "..oiiqitttttuuttoooooooooooooooo.ottttttssso....",
++    "..ozccctuuuuooooo................otttuuussdo....",
++    "...otuuuooooo....................ooooooooooo....",
++  ],
++  [
++    "................................................",
++    "..................................ooo...........",
++    ".................................oHhho..........",
++    "................................oHhhHhaooo......",
++    "................................ohhHhhAhhhooo...",
++    "................................ohHhhbAihhhiho..",
++    ".................................ohhHddhhhihho..",
++    ".................................oHHHddsssssho..",
++    ".................................oHHdddssHHHso..",
++    ".............................oooooHHdddssggggo..",
++    "......................oooooootttttttdddgggongo..",
++    "..................ooootttttttttttooooodddgongso.",
++    ".................otttttttttttttttotttodssggggdo.",
++    "...........oooooootttttttttttttttottuodssssmmo..",
++    ".......oooooooooottttttttttttttttottuodssssmmo..",
++    "...ooooottttttttottttttttttttttttottuoudddooo...",
++    "...ottttttttttttottttttttttttuuuuooooooooooo....",
++    "...ottttttttttttottttttttttuuuuuuottttttwwwo....",
++    "..oiiqitttttuuttoouuuuuuuuuuuooooottttttssso....",
++    "..ozccctuuuuooooo.ooooooooooo....otttuuussdo....",
++    "...otuuuooooo....................ooooooooooo....",
++  ],
++];
++
++// ---------------------------------------------------------------------------
++// 8. Standing crunches (standing) (32 x 40 -> 80 x 100 px)
++// ---------------------------------------------------------------------------
++const STANDING_CRUNCHES_FRAMES: readonly (readonly string[])[] = [
++  [
++    "................................",
++    "................................",
++    "..............ooooo.............",
++    ".............ohihhHo............",
++    "............ohHhhHhho...........",
++    "............oHhhHhhHo...........",
++    "........ooooohbbbbbHooooo.......",
++    ".......oowwwhihhhihhhwwwoo......",
++    ".......otsshihhhihhhiHssto......",
++    "......ootsshhssssssdHHsduoo.....",
++    ".....ootttuhsHHsssHHdHttutoo....",
++    ".....otttuthggggsggggHtttuto....",
++    "....oottuuohgwogggowgHottuuoo...",
++    "....otttutosgnogsgongdottttto...",
++    "....ottttoooggggdggggoootttto...",
++    "....otttooooodsmmmsdooooottto...",
++    "....oooooutoossssssdoottooooo...",
++    ".....ootttutooodddoootttuutoo...",
++    "......ootttwwwwdddwwxxtuutoo....",
++    ".......oottttettwtteuuuutoo.....",
++    "........ootvvttewettuuttoo......",
++    ".........oovvtttwtttuuooo.......",
++    "...........ovvttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owoooooooowoo.........",
++    "..........owttttoottwto.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........oiiqicoiiqico.........",
++    "..........ozzzzzozzzzzo.........",
++    "...........ottttootttto.........",
++  ],
++  [
++    "................................",
++    "................................",
++    "................................",
++    ".............ooooo..............",
++    "............ohihhHo.............",
++    "...........ohHhhHhho............",
++    "...........oHhhHhhHooooo........",
++    "........oooohbbbbbHowwwoo.......",
++    "........owwhihhhihhhssstoo......",
++    "........oshihhhihhhiHsdutoo.....",
++    "........oshhssssssdHHttuuto.....",
++    "........othssHsssHsdHtatuuoo....",
++    "........oohggggsggggHoAttutoo...",
++    ".........ohgoogggoogHoAttttto...",
++    ".........osgnngsgnngdoootttto...",
++    ".........ooggggdggggooooottto...",
++    "..........otdsmwmsdooottooooo...",
++    ".........ootssmmmsdootttuutoo...",
++    ".........oowwwdddwwwxxtuutoo....",
++    ".........ottetdddtetuuuutoo.....",
++    ".........otvvtetetttuuttoo......",
++    ".........oovvtttwtttuuooo.......",
++    "..........oovvttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........owttootttwuoo.........",
++    "..........owooooiiqicoo.........",
++    "..........owtttozzzzzo..........",
++    "..........owtttootttto..........",
++    "..........owtttuoooooo..........",
++    "..........owtttuo...............",
++    "..........owtttuo...............",
++    "..........oiiqico...............",
++    "..........ozzzzzo...............",
++    "...........otttto...............",
++  ],
++];
++
++// ---------------------------------------------------------------------------
++// 9. Jumping jacks (standing) (32 x 40 -> 80 x 100 px)
++// ---------------------------------------------------------------------------
++const JUMPING_JACKS_FRAMES: readonly (readonly string[])[] = [
++  [
++    "................................",
++    "................................",
++    "..............ooooo.............",
++    ".............ohihhHo............",
++    "............ohHhhHhho...........",
++    "............oHhhHhhHo...........",
++    "............ohbbbbbHo...........",
++    "...........ohihhhihhho..........",
++    "..........ohihhhihhhiHo.........",
++    "..........ohhssssssdHHo.........",
++    "..........ohsHHsssHHdHo.........",
++    "..........ohggggsggggHo.........",
++    "..........ohgwogggowgHo.........",
++    "..........osgnogsgongdo.........",
++    "...........oggggdggggo..........",
++    "............odsmmmsdo...........",
++    "............ossssssdo...........",
++    ".........oooooodddoooooo........",
++    ".........otttowdddwottto........",
++    "........oottuottwttottuoo.......",
++    "........otttuotewetottuto.......",
++    ".......oottutottwttotttuoo......",
++    ".......ooooooottwttooooooo......",
++    ".......otttootttwttuoottto......",
++    ".......otttootttwttuoottto......",
++    ".......otttootttwttuoottto......",
++    ".......ottuottttttttuottuo......",
++    ".......owwwottttttttuowwwo......",
++    ".......osssottttttttuossso......",
++    ".......ossdottttttttuossdo......",
++    ".......oooootttuoottwooooo......",
++    "..........owoooooooowoo.........",
++    "..........owttttoottwto.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........oiiqicoiiqico.........",
++    "..........ozzzzzozzzzzo.........",
++    "...........ottttootttto.........",
++  ],
++  [
++    "................................",
++    "................................",
++    "..............ooooo.............",
++    ".............ohihhHo............",
++    "............ohHhhHhho...........",
++    "............oHhhHhhHo...........",
++    "......ooooo.ohbbbbbHo.ooooo.....",
++    "......owwwoohihhhihhhoowwwo.....",
++    "......osssohihhhihhhiHossso.....",
++    "......ossdohhssssssdHHossdoo....",
++    ".....oottuohsHHsssHHdHottuto....",
++    ".....otttuohggggsggggHottuuo....",
++    ".....ottutohgwogggowgHotttuo....",
++    ".....otttoosgnogsgongdoottto....",
++    ".....otttoooggggdggggooottto....",
++    ".....otttotoodsmmmsdootottto....",
++    ".....ooooouoossssssdootooooo....",
++    ".....ootttutooodddoootttutoo....",
++    "......ootttutowdddwotttutoo.....",
++    ".......ootttuottwttottutoo......",
++    "........ootttotewetotttoo.......",
++    ".........ooooottwttooooo........",
++    "..........ovvtttwtttuuo.........",
++    "..........otttttwtttuuo.........",
++    "..........otttttwtttuuo.........",
++    "..........otttttwtttuuo.........",
++    ".........otttttttttttuuo........",
++    ".........otttttttttttuuo........",
++    ".........otttttttttttuuoo.......",
++    "........ootttttttttttuuto.......",
++    "........owtttutooootttwuo.......",
++    ".......oowoooooo..otoowooo......",
++    ".......owwtttoo...ototwwto......",
++    "......oowtttuoo...ooottwuoo.....",
++    "......owwtttuo.....oottwwuo.....",
++    "......owtttuto.....ootttwuoo....",
++    ".....owttttuoo......ottttwuo....",
++    ".....oiiqicto.......ooiiqico....",
++    ".....ozzzzzoo........ozzzzzo....",
++    "......otttto.........ootttto....",
++  ],
++];
++
++// ---------------------------------------------------------------------------
++// 10. Mountain climbers (floor horizontal, flush on the baseline) (48 x 21 -> 120 x 52 px)
++// ---------------------------------------------------------------------------
++const MOUNTAIN_CLIMBERS_FRAMES: readonly (readonly string[])[] = [
++  [
++    ".................................ohhHhhAhhhooo..",
++    ".................................ohHhhbAhhhihho.",
++    "..................................ohhHddhhihhho.",
++    "..................................oHHHddsssssho.",
++    "..................................oHHdddssHHHso.",
++    "..................................oHHdddssggggo.",
++    "...............................oooooHdddgggongo.",
++    "..........................ooooottttttdddddgongso",
++    ".....................ooooottttttttooooodssggggdo",
++    "..................oootttttttttttttotttodssssmmo.",
++    ".................ottttttttttttttttottuodssssmmo.",
++    "...............ooottttttttttttttttottuotdddooo..",
++    "...........ooooottttttttttttttttttooooouooo.....",
++    "........ooooooooottttttttttttttttuotttouo.......",
++    "......oootttttttotttttttttttuuuuuuotttoo........",
++    "...ooootttttttttottttttttttuuuuuuoottto.........",
++    "...ottttttttttttouuuuuuuuuuutttto.ottuo.........",
++    "...ottttttttuuttooooooootttttutto.owwwo.........",
++    "..occqctttuuuoooo.....oiiqitutooo.ossso.........",
++    "..ozcccuuuoooo........ozcccutoo...ossdo.........",
++    "...otuutooo............otuutoo....ooooo.........",
++  ],
++  [
++    ".................................ohhHhhAhhhooo..",
++    ".................................ohHhhbAhhhihho.",
++    "..................................ohhHddhhihhho.",
++    "..................................oHHHddsssssho.",
++    "..................................oHHdddssHHHso.",
++    "..................................oHHdddssggggo.",
++    "...............................oooooHdddgggongo.",
++    "..........................ooooottttttdddddgongso",
++    ".....................ooooottttttttooooodssggggdo",
++    "..................oootttttttttttttotttodssssmmo.",
++    ".................ottttttttttttttttottuodssssmmo.",
++    "...............ooottttttttttttttttottuotdddooo..",
++    "...........ooooottttttttttttttttttooooouooo.....",
++    "........ooooooooottttttttttttttttuotttouo.......",
++    "......oootttttttotttttttttttuuuuuuotttoo........",
++    "...ooootttttttttottttttttttuuuuuuoottto.........",
++    "...ottttttttttttouuuuuuuuuuutttto.ottuo.........",
++    "...ottttttttuuttooooooootttttutto.owwwo.........",
++    "..oiiqitttuuuoooo.....occqctutooo.ossso.........",
++    "..ozcccuuuoooo........ozcccutoo...ossdo.........",
++    "...otuutooo............otuutoo....ooooo.........",
++  ],
++];
++
++// ---------------------------------------------------------------------------
++// 11. Back & shoulder stretch (standing) (32 x 40 -> 80 x 100 px)
++// ---------------------------------------------------------------------------
++const BACK_SHOULDER_STRETCH_FRAMES: readonly (readonly string[])[] = [
++  [
++    "................................",
++    "............ooooooooo...........",
++    "...........oowwwowwwoo..........",
++    "..........ootshihhHstoo.........",
++    "..........otthHhhHhhuto.........",
++    ".........oottHhhHhhHuuoo........",
++    "........oottthbbbbbHtutoo.......",
++    ".......oottthihhhihhhtutoo......",
++    ".......ottthihhhihhhiHtuto......",
++    "......oottuhhssssssdHHtuuoo.....",
++    ".....ootttuhsHHsssHHdHttutoo....",
++    ".....otttuthggggsggggHttttto....",
++    ".....ottttohgwogggowgHotttto....",
++    ".....otttoosgnogsgongdoottto....",
++    ".....oooootoggggdggggotooooo....",
++    ".....oottuuoodsmmmsdoottuuoo....",
++    "......otttutossssssdotttuto.....",
++    "......ootttuooodddooottutoo.....",
++    ".......oottwwwwdddwwxxtuoo......",
++    "........ottttettwtteuuuto.......",
++    "........ootvvttewettuutoo.......",
++    ".........oovvtttwtttuuoo........",
++    "...........ovvttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owoooooooowoo.........",
++    "..........owttttoottwto.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........oiiqicoiiqico.........",
++    "..........ozzzzzozzzzzo.........",
++    "...........ottttootttto.........",
++  ],
++  [
++    "................................",
++    "...............ooooooooo........",
++    "..............oowwwowwwoo.......",
++    ".............ootsssosssto.......",
++    "............ootthihhHsduoo......",
++    "...........ootthHhhHhhtuto......",
++    "...........otttHhhHhhHttuoo.....",
++    "..........oottuhbbbbbHttutoo....",
++    ".........oottthhihhhihhttuto....",
++    "........oottthhihhhihhhHtuuoo...",
++    ".......ootttuhhssssssdHHttuto...",
++    ".......otttuthsHHsssHHdHtttuoo..",
++    ".......ottttohggggsggggHotttto..",
++    ".......otttoohgwogggowgHotttto..",
++    ".......oooooosgnogsgongdoottto..",
++    ".......oottutoggggdggggotooooo..",
++    "........otttuoodsmmmsdotttutoo..",
++    "........oottutossssssdtttuuoo...",
++    ".........ottwwwwwdddwxxtuuto....",
++    ".........otttttetdddteututoo....",
++    ".........ootvvttteteuututoo.....",
++    "..........oovvttttttuuttoo......",
++    "...........ovvttttttuuooo.......",
++    "...........ottttttttuuo.........",
++    "...........ottttwttuuo..........",
++    "...........ottttwttuuo..........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........otttttttttuuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owoooooooowoo.........",
++    "..........owttttoottwto.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........oiiqicoiiqico.........",
++    "..........ozzzzzozzzzzo.........",
++    "...........ottttootttto.........",
++  ],
++];
++
++// ---------------------------------------------------------------------------
++// Relance — standing hands on hips, tapping her right foot while waiting for « Fait ! » (32 x 40)
++// ---------------------------------------------------------------------------
++const RELANCE_FRAMES: readonly (readonly string[])[] = [
++  [
++    "................................",
++    "................................",
++    "..............ooooo.............",
++    ".............ohihhHo............",
++    "............ohHhhHhho...........",
++    "............oHhhHhhHo...........",
++    "............ohbbbbbHo...........",
++    "...........ohihhhihhho..........",
++    "..........ohihhhihhhiHo.........",
++    "..........ohhssssssdHHo.........",
++    "..........ohsHHsssHHdHo.........",
++    "..........ohggggsggggHo.........",
++    "..........ohgwogggowgHo.........",
++    "..........osgnogsgongdo.........",
++    "...........oggggdggggo..........",
++    "............odsmmmsdo...........",
++    "............ossssssdo...........",
++    ".........oooooodddoooooo........",
++    ".........otttowdddwottto........",
++    "........oottuottwttottuoo.......",
++    "........otttuotewetottuto.......",
++    "......oottuottttwtttuouttoo.....",
++    ".....ottuo.ottttwtttuo.outto....",
++    "....ottuo..ottttwtttuo..outto...",
++    "....ottuo..ottttwtttuo..outto...",
++    ".....ottuo.ottttwtttuo.outto....",
++    "......osssoottttwtttuoossdo.....",
++    "......osddoottttwtttuooddso.....",
++    ".......ooo.ottttwtttuo.ooo......",
++    "...........ottttttttuo..........",
++    "...........otttuoottwo..........",
++    "..........owoooooooowoo.........",
++    "..........owttttoottwto.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........oiiqicoiiqico.........",
++    "..........ozzzzzozzzzzo.........",
++    "...........ottttootttto.........",
++  ],
++  [
++    "................................",
++    "................................",
++    "..............ooooo.............",
++    ".............ohihhHo............",
++    "............ohHhhHhho...........",
++    "............oHhhHhhHo...........",
++    "............ohbbbbbHo...........",
++    "...........ohihhhihhho..........",
++    "..........ohihhhihhhiHo.........",
++    "..........ohhssssssdHHo.........",
++    "..........ohsHHsssHHdHo.........",
++    "..........ohggggsggggHo.........",
++    "..........ohgwogggowgHo.........",
++    "..........osgnogsgongdo.........",
++    "...........oggggdggggo..........",
++    "............odsmmmsdo...........",
++    "............ossssssdo...........",
++    ".........oooooodddoooooo........",
++    ".........otttowdddwottto........",
++    "........oottuottwttottuoo.......",
++    "........otttuotewetottuto.......",
++    "......oottuottttwtttuouttoo.....",
++    ".....ottuo.ottttwtttuo.outto....",
++    "....ottuo..ottttwtttuo..outto...",
++    "....ottuo..ottttwtttuo..outto...",
++    ".....ottuo.ottttwtttuo.outto....",
++    "......osssoottttwtttuoossdo.....",
++    "......osddoottttwtttuooddso.....",
++    ".......ooo.ottttwtttuo.ooo......",
++    "...........ottttttttuo..........",
++    "...........otttuoottwo..........",
++    "..........owoooooooowoo.........",
++    "..........owttttoottwto.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoottwuo.........",
++    "..........owtttuoiiqico.........",
++    "..........oiiqicozzzzzo.........",
++    "..........ozzzzzootttto.........",
++    "...........otttt................",
++  ],
++];
++
++const SPRITE_ANIMATIONS: Readonly<Record<CoachSpriteKey, SpriteAnimation>> = {
++  idle: makeAnim("idle", IDLE_FRAMES, {
++    frameDurationMs: 750,
++    reducedMotionFrameIndex: 0,
++  }),
++  celebrating: makeAnim("celebrating", CELEBRATING_FRAMES, {
++    frameDurationMs: 260,
++    reducedMotionFrameIndex: 0,
++  }),
++  closing: makeAnim("closing", CLOSING_FRAMES, {
++    frameDurationMs: 320,
++    reducedMotionFrameIndex: 0,
++  }),
++  relance: makeAnim("relance", RELANCE_FRAMES, {
++    frameDurationMs: 380,
++    reducedMotionFrameIndex: 0,
++  }),
++  squats: makeAnim("squats", SQUATS_FRAMES, {
++    frameDurationMs: 480,
++    reducedMotionFrameIndex: 1,
++  }),
++  lunges: makeAnim("lunges", LUNGES_FRAMES, {
++    frameDurationMs: 520,
++    reducedMotionFrameIndex: 1,
++  }),
++  "calf-raises": makeAnim("calf-raises", CALF_RAISES_FRAMES, {
++    frameDurationMs: 420,
++    reducedMotionFrameIndex: 1,
++  }),
++  pushups: makeAnim("pushups", PUSHUPS_FRAMES, {
++    frameDurationMs: 360,
++    reducedMotionFrameIndex: 1,
++  }),
++  "shadow-boxing": makeAnim("shadow-boxing", SHADOW_BOXING_FRAMES, {
++    frameDurationMs: 260,
++    reducedMotionFrameIndex: 1,
++  }),
++  "arm-circles": makeAnim("arm-circles", ARM_CIRCLES_FRAMES, {
++    frameDurationMs: 300,
++    reducedMotionFrameIndex: 1,
++  }),
++  plank: makeAnim("plank", PLANK_FRAMES, {
++    frameDurationMs: 650,
++    reducedMotionFrameIndex: 0,
++  }),
++  "standing-crunches": makeAnim("standing-crunches", STANDING_CRUNCHES_FRAMES, {
++    frameDurationMs: 360,
++    reducedMotionFrameIndex: 1,
++  }),
++  "jumping-jacks": makeAnim("jumping-jacks", JUMPING_JACKS_FRAMES, {
++    frameDurationMs: 300,
++    reducedMotionFrameIndex: 0,
++  }),
++  "mountain-climbers": makeAnim("mountain-climbers", MOUNTAIN_CLIMBERS_FRAMES, {
++    frameDurationMs: 240,
++    reducedMotionFrameIndex: 0,
++  }),
++  "back-shoulder-stretch": makeAnim("back-shoulder-stretch", BACK_SHOULDER_STRETCH_FRAMES, {
++    frameDurationMs: 680,
++    reducedMotionFrameIndex: 0,
++  }),
++};
++
++export function getCoachSpriteAnimation(key: CoachSpriteKey): SpriteAnimation {
++  return SPRITE_ANIMATIONS[key];
++}
++
++export function getCoachSpriteKeyForState(
++  state: Pick<CoachState, "phase" | "exercise" | "step">,
++): CoachSpriteKey {
++  if (state.phase === "celebrating") return "celebrating";
++  if (state.phase === "closing") return "closing";
++  if (state.phase === "active" && state.step === "relance") return "relance";
++  if (state.phase === "active" && state.exercise !== null) return state.exercise.id;
++  return "idle";
++}
++
++/** Mamie stands back up for the Relance, even after a floor exercise. */
++export function getCoachPostureForState(
++  state: Pick<CoachState, "phase" | "exercise" | "step">,
++): CoachPosture {
++  if (state.exercise === null) return "idle";
++  if (state.phase === "active" && state.step === "relance") return "standing";
++  return state.exercise.posture;
++}
